@@ -131,7 +131,9 @@ func TestRegistrationAPIStdioFixture(t *testing.T) {
 		}
 		if req.Method == "tools/list" {
 			_ = os.WriteFile(filepath.Join(os.Getenv("MCPJUNGLE_API_ROOT"), "listing"), []byte("1"), 0600)
-			select {}
+			for {
+				time.Sleep(time.Hour)
+			}
 		}
 		result := map[string]any{"protocolVersion": "2025-03-26", "serverInfo": map[string]string{"name": "fixture", "version": "1"}, "capabilities": map[string]any{"tools": map[string]any{}}}
 		response, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})

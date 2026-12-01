@@ -182,7 +182,7 @@ func TestResolveTargetDirForExport(t *testing.T) {
 			expectedError: false,
 			validateDir: func(t *testing.T, dir string) {
 				// Verify the path has been cleaned
-				if strings.Contains(dir, "..") || strings.Contains(dir, "/.") {
+				if filepath.Clean(dir) != dir {
 					t.Errorf("expected path to be cleaned, got %s", dir)
 				}
 			},

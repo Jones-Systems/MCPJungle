@@ -393,6 +393,9 @@ func captureStdioServerStderr(name string, c *client.Client) {
 func runStdioServer(ctx context.Context, s *model.McpServer, initReqTimeoutSec int) (*client.Client, error) {
 	return runStdioServerLifetime(ctx, s, initReqTimeoutSec, false)
 }
+
+var registrationCommandContext = exec.CommandContext
+
 func runRegistrationStdioServer(ctx context.Context, s *model.McpServer, initReqTimeoutSec int) (*client.Client, error) {
 	return runStdioServerLifetime(ctx, s, initReqTimeoutSec, true)
 }
@@ -414,7 +417,7 @@ func runStdioServerLifetime(ctx context.Context, s *model.McpServer, initReqTime
 		// Successful stateful sessions outlive one request; initialization cancellation closes explicitly.
 		cmd := exec.Command(command, args...)
 		if requestLifetime {
-			cmd = exec.CommandContext(ctx, command, args...)
+			cmd = registrationCommandContext(ctx, command, args...)
 		}
 		cmd.Env = append(os.Environ(), env...)
 		return cmd, nil
