@@ -1,0 +1,126 @@
+{
+  "repository": "Jones-Systems/MCPJungle",
+  "worktree": "/home/malcolmjones/Projects/MCPJungle-worktrees/darwin-assets-20261002",
+  "branch": "work/darwin-assets-20261002",
+  "head": "ed9c6c61a2445ed2605d290243f6e1198bc37a97",
+  "tree": "6d23a8c1d4734628d3925375cf20c77f51f7b9c6",
+  "git_owner": "root coordinator; no worker Git mutation",
+  "source_17": {
+    "path": "/home/malcolmjones/Projects/MCPJungle-worktrees/darwin-assets-20261002/.task-assets/source-17.json",
+    "bytes": 1774,
+    "sha256": "aa8f43670e9760f3a3e9e3ed5e71021d89d30baf7d7ff2ae8f4b03cd26027c5f"
+  },
+  "source_17_count": 17,
+  "source_17_bytes": 190665,
+  "source_18_ancillary_release": {
+    "path": "/home/malcolmjones/Projects/MCPJungle-worktrees/darwin-assets-20261002/.task-assets/source-18.json",
+    "bytes": 1862,
+    "sha256": "28842e7d963ef57c429813ad76ef456be60ae7c9ee8653c237e629ce5acb1288"
+  },
+  "actual_build_input_18": {
+    "path": "/home/malcolmjones/Projects/MCPJungle-worktrees/darwin-assets-20261002/.task-assets/build-input-18.json",
+    "bytes": 1861,
+    "sha256": "99369164796f8721d9d0684259353f0cea582d54803ca89278a82583e0408665"
+  },
+  "all_source_19": {
+    "path": "/home/malcolmjones/Projects/MCPJungle-worktrees/darwin-assets-20261002/.task-assets/all-source-19.json",
+    "bytes": 1949,
+    "sha256": "bf7c8ab97b03c13090a043884ebe8f7d4c02452b573f290173f2610ffd8ea766"
+  },
+  "logo": {
+    "path": "/home/malcolmjones/Projects/MCPJungle-worktrees/darwin-assets-20261002/assets/logo.png",
+    "bytes": 1437218,
+    "sha256": "cd833635bf51b3cbb9e21d08b3bd973e1ffbdf64416c98c57bc87cf7944805c2"
+  },
+  "logo_matches_base": true,
+  "node_version": "v24.19.0",
+  "npm_version": "11.17.0",
+  "node_binary": {
+    "path": "/home/malcolmjones/.local/lib/nodejs/node-v24.19.0-linux-x64/bin/node",
+    "bytes": 125989464,
+    "sha256": "bc17c508ffeed0ec622934f9b7fa72f8e78da65350e63c3eceb56fa688aa5e12"
+  },
+  "npm_entrypoint": {
+    "path": "/home/malcolmjones/.local/lib/nodejs/node-v24.19.0-linux-x64/lib/node_modules/npm/bin/npm-cli.js",
+    "bytes": 54,
+    "sha256": "8e5f6f3429f8cdbe693cdc29904e9d5a7b127a494bd15c804bd54c7403bfcbe7"
+  },
+  "install": {
+    "argv": [
+      "/home/malcolmjones/.local/lib/nodejs/node-v24.19.0-linux-x64/bin/npm",
+      "ci"
+    ],
+    "cwd": "/home/malcolmjones/Projects/MCPJungle-worktrees/darwin-assets-20261002/web/dashboard",
+    "environment_intent": "allowlisted environment; task-local HOME/TMPDIR/npm cache/config; public npm registry; no inherited auth/proxy/credential transport",
+    "exit_code": 0,
+    "wall_seconds": 2.2888300493359566
+  },
+  "build": {
+    "argv": [
+      "/home/malcolmjones/.local/lib/nodejs/node-v24.19.0-linux-x64/bin/npm",
+      "run",
+      "build"
+    ],
+    "cwd": "/home/malcolmjones/Projects/MCPJungle-worktrees/darwin-assets-20261002/web/dashboard",
+    "environment_intent": "allowlisted environment; task-local HOME/TMPDIR/npm cache/config; public npm registry; no inherited auth/proxy/credential transport",
+    "exit_code": 0,
+    "wall_seconds": 3.30739776045084
+  },
+  "checks": {
+    "typecheck": "passed inside npm run build",
+    "vite_build": "passed",
+    "web_embedded_dist_recursive_equality": true,
+    "safe_types": "only regular files and directories; no symlinks",
+    "tracked_diff_empty": true,
+    "before_after_defect_gate": "inapplicable; no defect correction or source change",
+    "archive_matches_dist_manifest": true
+  },
+  "dist_files": 4,
+  "dist_bytes": 1645682,
+  "dist_manifest": {
+    "path": "/home/malcolmjones/Projects/MCPJungle-worktrees/darwin-assets-20261002/.task-assets/dist-manifest.json",
+    "bytes": 591,
+    "sha256": "3bc4ee8c31f5317379afca6ec42c4b01f0773c504c492cdb6450ab0817b61056"
+  },
+  "archive": {
+    "path": "/home/malcolmjones/Projects/MCPJungle-worktrees/darwin-assets-20261002/.task-assets/dashboard-dist.tar.gz",
+    "bytes": 1471249,
+    "sha256": "ae9abc897af05a611e73fbadf4567af41d0b10c00909581fd201fafc9fedaf79"
+  },
+  "copy_semantics": "Original script rm-rf omitted because embedded output target was absent; copytree made exact output. No-existing-output preimage equivalence only.",
+  "retained_paths": {
+    "/home/malcolmjones/Projects/MCPJungle-worktrees/darwin-assets-20261002/web/dashboard/node_modules": 72962266,
+    "/home/malcolmjones/Projects/MCPJungle-worktrees/darwin-assets-20261002/.task-assets/npm-cache": 15541847,
+    "/home/malcolmjones/Projects/MCPJungle-worktrees/darwin-assets-20261002/.task-assets/home": 0,
+    "/home/malcolmjones/Projects/MCPJungle-worktrees/darwin-assets-20261002/.task-assets/tmp": 2773340,
+    "/home/malcolmjones/Projects/MCPJungle-worktrees/darwin-assets-20261002/web/dashboard/dist": 1645682,
+    "/home/malcolmjones/Projects/MCPJungle-worktrees/darwin-assets-20261002/internal/dashboardui/dist": 1645682
+  },
+  "cleanup_owner": "root coordinator owns retained worktree/assets/caches; task-local lifetime until separately authorized transfer and retention/cleanup disposition; no shared or tmp data created/deleted",
+  "go_dependency_sizing": "unavailable: no Go executable on PATH; /usr/local/go/bin/go absent. No install, cache download, test or build attempted. Native peak footprint remains unknown.",
+  "install_warning": "npm 11.17.0 warned esbuild postinstall not yet covered by allowScripts. No approval override was applied; typecheck and Vite completed successfully.",
+  "admission_snapshots": [
+    {
+      "source": "inspect-linux-system-telemetry collect_work_capacity.py --format admission",
+      "collected_at_utc": "2026-10-02T01:58:24Z",
+      "heavy_start": "npm ci",
+      "cpu_used_percent": 1.58,
+      "ram_available_gib": 43.91,
+      "one_fully_used_core_percent": 6.25,
+      "agent_batch_ceiling": 10,
+      "serial_test_process_ceiling": 1,
+      "broad_test_allowed": true
+    },
+    {
+      "source": "inspect-linux-system-telemetry collect_work_capacity.py --format admission",
+      "collected_at_utc": "2026-10-02T01:58:49Z",
+      "heavy_start": "npm run build",
+      "cpu_used_percent": 7.59,
+      "ram_available_gib": 43.88,
+      "one_fully_used_core_percent": 6.25,
+      "agent_batch_ceiling": 10,
+      "serial_test_process_ceiling": 1,
+      "broad_test_allowed": true
+    }
+  ]
+}

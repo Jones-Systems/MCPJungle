@@ -1,0 +1,11 @@
+{
+  "argv": [
+    "/home/malcolmjones/.local/lib/nodejs/node-v24.19.0-linux-x64/bin/npm",
+    "run",
+    "build"
+  ],
+  "cwd": "/home/malcolmjones/Projects/MCPJungle-worktrees/darwin-assets-20261002/web/dashboard",
+  "environment_intent": "allowlisted environment; task-local HOME/TMPDIR/npm cache/config; public npm registry; no inherited auth/proxy/credential transport",
+  "exit_code": 0,
+  "wall_seconds": 3.30739776045084
+}

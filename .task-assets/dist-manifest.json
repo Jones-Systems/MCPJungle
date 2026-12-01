@@ -1,0 +1,22 @@
+[
+  {
+    "path": "assets/index-CpW4fVQD.css",
+    "bytes": 17770,
+    "sha256": "1d815a377a8fcf6b921a6883f8bb9ff64bf8cd46dc469ba639fb9c2efd4ccc21"
+  },
+  {
+    "path": "assets/index-DUqv2k4t.js",
+    "bytes": 190288,
+    "sha256": "13630f8c55e3ce5510290f53002b78f8855e8262642e1db26bcc01aac4a41251"
+  },
+  {
+    "path": "assets/logo-DL7lEei4.png",
+    "bytes": 1437218,
+    "sha256": "cd833635bf51b3cbb9e21d08b3bd973e1ffbdf64416c98c57bc87cf7944805c2"
+  },
+  {
+    "path": "index.html",
+    "bytes": 406,
+    "sha256": "9bd4de73e1c1fb73212cd3d1fcf11c2af1d6e1fcadc5f73eb121810b44a575e9"
+  }
+]

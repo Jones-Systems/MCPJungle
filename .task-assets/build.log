@@ -1,0 +1,14 @@
+
+> @mcpjungle/dashboard@0.1.0 build
+> tsc --noEmit && vite build
+
+vite v5.4.21 building for production...
+transforming...
+✓ 38 modules transformed.
+rendering chunks...
+computing gzip size...
+dist/index.html                     0.41 kB │ gzip:  0.28 kB
+dist/assets/logo-DL7lEei4.png   1,437.22 kB
+dist/assets/index-CpW4fVQD.css     17.77 kB │ gzip:  4.17 kB
+dist/assets/index-DUqv2k4t.js     190.29 kB │ gzip: 55.61 kB
+✓ built in 990ms
