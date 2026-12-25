@@ -75,7 +75,7 @@ func (s *Server) getPromptWithArgsHandler() gin.HandlerFunc {
 			args[k] = v
 		}
 
-		resp, err := s.mcpService.GetPromptWithArgs(c, request.Name, args)
+		resp, err := s.mcpService.GetPromptWithArgs(c.Request.Context(), request.Name, args)
 		if err != nil {
 			handleServiceError(c, fmt.Errorf("failed to get prompt: %w", err))
 			return

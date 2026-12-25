@@ -58,7 +58,7 @@ func (s *Server) invokeToolHandler() gin.HandlerFunc {
 		// remove name from args since it was an input for the api, not for the tool
 		delete(args, "name")
 
-		resp, err := s.mcpService.InvokeTool(c, name, args)
+		resp, err := s.mcpService.InvokeTool(c.Request.Context(), name, args)
 		if err != nil {
 			handleServiceError(c, fmt.Errorf("failed to invoke tool: %w", err))
 			return

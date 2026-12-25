@@ -714,30 +714,12 @@ func (e *registrationSessionCloseError) Error() string { return e.err.Error() }
 func (e *registrationSessionCloseError) Unwrap() error { return e.err }
 
 func (m *MCPService) closeRegistrationSession(ctx context.Context, name string) error {
-	if err := ctx.Err(); err != nil {
-		return err
+	err := m.sessionManager.closeSession(ctx, name, nil)
+	var cleanupErr *ConnectionCleanupError
+	if errors.As(err, &cleanupErr) {
+		return &registrationSessionCloseError{err: cleanupErr.Err}
 	}
-	sm := m.sessionManager
-	for !sm.mu.TryLock() {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(5 * time.Millisecond):
-		}
-	}
-	defer sm.mu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if session := sm.sessions[name]; session != nil {
-		if session.Client != nil {
-			if err := session.Client.Close(); err != nil {
-				return &registrationSessionCloseError{err: err}
-			}
-		}
-		delete(sm.sessions, name)
-	}
-	return nil
+	return err
 }
 
 func (m *MCPService) ShutdownRegistrations(ctx context.Context) error {

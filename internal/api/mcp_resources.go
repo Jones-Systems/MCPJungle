@@ -69,7 +69,7 @@ func (s *Server) readResourceHandler() gin.HandlerFunc {
 			return
 		}
 
-		resp, err := s.mcpService.ReadResource(c, request.URI)
+		resp, err := s.mcpService.ReadResource(c.Request.Context(), request.URI)
 		if err != nil {
 			handleServiceError(c, fmt.Errorf("failed to read resource: %w", err))
 			return

@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"sync"
@@ -15,26 +16,53 @@ import (
 
 const (
 	// DefaultSessionIdleTimeoutSec is the default idle timeout for stateful sessions in seconds.
-	// Sessions that are idle for longer than this duration will be closed.
-	DefaultSessionIdleTimeoutSec = 3600 // 1 hour
+	DefaultSessionIdleTimeoutSec = 3600
 
-	// sessionCleanupIntervalSec is the interval at which the session manager checks for idle sessions.
-	sessionCleanupIntervalSec = 60 // 1 minute
+	sessionCleanupIntervalSec = 60
 )
 
 // ManagedSession represents a persistent connection to an MCP server.
 type ManagedSession struct {
 	ServerName string
+	ServerID   uint
 	Client     *client.Client
 	CreatedAt  time.Time
 	LastUsedAt time.Time
+
+	cancel   context.CancelFunc
+	inFlight int // guarded by SessionManager.mu
 }
+
+type sessionStart struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+type sessionTransition struct {
+	done chan struct{}
+	err  error // written before done is closed
+}
+
+type replacedManagedSession struct{ session *ManagedSession }
+
+func (e *replacedManagedSession) Error() string {
+	return "cached session belongs to a replaced registration"
+}
+
+type sessionAdmission func(context.Context, *model.McpServer) (context.Context, func(error), error)
 
 // SessionManager manages persistent connections to MCP servers configured in stateful mode.
 type SessionManager struct {
-	mu       sync.RWMutex
-	sessions map[string]*ManagedSession // key: server name
+	mu sync.RWMutex
 
+	sessions      map[string]*ManagedSession
+	starts        map[string]map[*sessionStart]struct{}
+	creating      map[string]*sessionTransition
+	closing       map[string]*sessionTransition
+	closeFailures map[string]error
+	stopped       bool
+
+	db                *gorm.DB
 	idleTimeoutSec    int
 	initReqTimeoutSec int
 	cleanupTicker     *time.Ticker
@@ -44,20 +72,16 @@ type SessionManager struct {
 
 // SessionManagerConfig holds configuration for the SessionManager.
 type SessionManagerConfig struct {
-	// DB is the database handle used when new sessions need to load persisted
-	// upstream OAuth credentials during connection setup.
+	// DB is used to load persisted upstream OAuth credentials.
 	DB *gorm.DB
 
-	// IdleTimeoutSec is the idle timeout in seconds for stateful sessions.
-	// Sessions idle for longer than this will be closed.
-	// If set to 0, sessions will never be closed due to inactivity.
+	// IdleTimeoutSec is the maximum idle time, or zero to disable idle cleanup.
 	IdleTimeoutSec int
 
 	// InitReqTimeoutSec is the timeout for MCP server initialization requests.
 	InitReqTimeoutSec int
 }
 
-// NewSessionManager creates a new SessionManager instance.
 func NewSessionManager(cfg *SessionManagerConfig) *SessionManager {
 	idleTimeout := cfg.IdleTimeoutSec
 	if idleTimeout < 0 {
@@ -66,116 +90,362 @@ func NewSessionManager(cfg *SessionManagerConfig) *SessionManager {
 
 	sm := &SessionManager{
 		sessions:          make(map[string]*ManagedSession),
+		starts:            make(map[string]map[*sessionStart]struct{}),
+		creating:          make(map[string]*sessionTransition),
+		closing:           make(map[string]*sessionTransition),
+		closeFailures:     make(map[string]error),
+		db:                cfg.DB,
 		idleTimeoutSec:    idleTimeout,
 		initReqTimeoutSec: cfg.InitReqTimeoutSec,
 		cleanupStopChan:   make(chan struct{}),
-		createSessionFunc: func(ctx context.Context, s *model.McpServer, initReqTimeoutSec int) (*client.Client, error) {
-			return createMcpServerConnectionWithDB(ctx, cfg.DB, s, initReqTimeoutSec, true)
-		},
 	}
-
-	// Start cleanup goroutine if idle timeout is enabled
 	if idleTimeout > 0 {
 		sm.startCleanupRoutine()
 	}
-
 	return sm
 }
 
-// GetOrCreateSession returns an existing session for the server or creates a new one.
-// This method should only be called for servers with SessionMode set to stateful.
+// beginStart reserves an opening before the registration gate is released.
+// Retirement can cancel and wait for all outstanding opens for this name,
+// including stateless opens that would otherwise have no cached session.
+func (sm *SessionManager) beginStart(ctx context.Context, server *model.McpServer) (context.Context, func(error), error) {
+	name := server.Name
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	if sm.stopped {
+		return nil, nil, errors.New("session manager is shutting down")
+	}
+	if sm.closing[name] != nil {
+		return nil, nil, fmt.Errorf("session for server %q is closing", name)
+	}
+	if err := sm.cleanupErrorLocked(name); err != nil {
+		return nil, nil, err
+	}
+
+	openCtx, cancel := context.WithCancel(ctx)
+	start := &sessionStart{cancel: cancel, done: make(chan struct{})}
+	if sm.starts[name] == nil {
+		sm.starts[name] = make(map[*sessionStart]struct{})
+	}
+	sm.starts[name][start] = struct{}{}
+	return openCtx, func(err error) {
+		cancel()
+		sm.mu.Lock()
+		defer sm.mu.Unlock()
+		sm.rememberCleanupFailureLocked(name, err)
+		delete(sm.starts[name], start)
+		if len(sm.starts[name]) == 0 {
+			delete(sm.starts, name)
+		}
+		close(start.done)
+	}, nil
+}
+
+// GetOrCreateSession returns the cached client. Request handlers use acquire
+// and release to hold a session for the duration of their call.
 func (sm *SessionManager) GetOrCreateSession(ctx context.Context, server *model.McpServer) (*client.Client, error) {
-	sm.mu.Lock()
-	defer sm.mu.Unlock()
-
-	// Check if we have an existing session
-	if session, exists := sm.sessions[server.Name]; exists {
-		session.LastUsedAt = time.Now()
-		return session.Client, nil
-	}
-
-	// Create a new session
-	mcpClient, err := sm.createSessionFunc(ctx, server, sm.initReqTimeoutSec)
+	session, err := sm.acquireManaged(ctx, server, sm.beginStart, nil)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create session for server '%s': %w", server.Name, err)
+		return nil, err
 	}
-
-	sm.sessions[server.Name] = &ManagedSession{
-		ServerName: server.Name,
-		Client:     mcpClient,
-		CreatedAt:  time.Now(),
-		LastUsedAt: time.Now(),
-	}
-
-	log.Printf("[SessionManager] Created new stateful session for server '%s'", server.Name)
-
-	return mcpClient, nil
+	sm.release(session)
+	return session.Client, nil
 }
 
-// CloseSession closes and removes the session for the given server.
-func (sm *SessionManager) CloseSession(serverName string) {
-	sm.mu.Lock()
-	defer sm.mu.Unlock()
-
-	if session, exists := sm.sessions[serverName]; exists {
-		if session.Client != nil {
-			if err := session.Client.Close(); err != nil {
-				log.Printf("[SessionManager] Error closing session for server '%s': %v", serverName, err)
+func (sm *SessionManager) acquireManaged(
+	ctx context.Context,
+	server *model.McpServer,
+	admit sessionAdmission,
+	checkReady func(context.Context, *model.McpServer) error,
+) (*ManagedSession, error) {
+	for {
+		openCtx, finish, err := admit(ctx, server)
+		if err != nil {
+			return nil, err
+		}
+		session, err := sm.acquire(openCtx, server)
+		if err == nil && checkReady != nil {
+			if err = checkReady(openCtx, server); err != nil {
+				sm.release(session)
+				session = nil
 			}
 		}
-		delete(sm.sessions, serverName)
-		log.Printf("[SessionManager] Closed session for server '%s'", serverName)
-	}
-}
+		finish(nil) // acquire records initialization cleanup failures.
 
-// InvalidateSession closes and removes a session due to a detected error.
-// This is called reactively when a connection error is detected during a tool call.
-// The next call to GetOrCreateSession will create a fresh session.
-func (sm *SessionManager) InvalidateSession(serverName string, reason string) {
-	sm.mu.Lock()
-	defer sm.mu.Unlock()
-
-	if session, exists := sm.sessions[serverName]; exists {
-		if session.Client != nil {
-			if err := session.Client.Close(); err != nil {
-				log.Printf("[SessionManager] Error closing unhealthy session for server '%s': %v", serverName, err)
-			}
+		var replaced *replacedManagedSession
+		if !errors.As(err, &replaced) {
+			return session, err
 		}
-		delete(sm.sessions, serverName)
-		log.Printf("[SessionManager] Invalidated unhealthy session for server '%s': %s", serverName, reason)
+		// Retire the old client after releasing this opening, then recheck
+		// admission so a concurrent fence cannot slip past the retry.
+		err = sm.closeSession(ctx, server.Name, func(s *ManagedSession) bool { return s == replaced.session })
+		if err != nil {
+			return nil, err
+		}
 	}
 }
 
-// CloseAllSessions closes all managed sessions.
-// This should be called when the MCPJungle server is shutting down.
-func (sm *SessionManager) CloseAllSessions() {
+func (sm *SessionManager) acquire(ctx context.Context, server *model.McpServer) (*ManagedSession, error) {
+	name := server.Name
+	for {
+		sm.mu.Lock()
+		if err := ctx.Err(); err != nil {
+			sm.mu.Unlock()
+			return nil, err
+		}
+		if err := sm.cleanupErrorLocked(name); err != nil {
+			sm.mu.Unlock()
+			return nil, err
+		}
+		if session := sm.sessions[name]; session != nil {
+			if server.ID != 0 && server.ID != session.ServerID {
+				sm.mu.Unlock()
+				return nil, &replacedManagedSession{session: session}
+			}
+			session.inFlight++
+			session.LastUsedAt = time.Now()
+			sm.mu.Unlock()
+			return session, nil
+		}
+		if pending := sm.creating[name]; pending != nil {
+			sm.mu.Unlock()
+			if err := pending.wait(ctx); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		pending := &sessionTransition{done: make(chan struct{})}
+		sm.creating[name] = pending
+		sm.mu.Unlock()
+
+		return sm.initialize(ctx, server, pending)
+	}
+}
+
+func (sm *SessionManager) initialize(ctx context.Context, server *model.McpServer, pending *sessionTransition) (*ManagedSession, error) {
+	sessionCtx, cancel := context.WithCancel(context.Background())
+	session := &ManagedSession{ServerName: server.Name, ServerID: server.ID, cancel: cancel}
+	var err error
+	if sm.createSessionFunc != nil {
+		session.Client, err = sm.createSessionFunc(ctx, server, sm.initReqTimeoutSec)
+	} else {
+		session.Client, err = createMcpServerConnectionWithLifetime(ctx, sessionCtx, sm.db, server, sm.initReqTimeoutSec, true)
+	}
+
+	sm.mu.Lock()
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		sm.mu.Unlock()
+		err = errors.Join(err, session.close())
+		err = fmt.Errorf("failed to create session for server %q: %w", server.Name, err)
+		sm.mu.Lock()
+		sm.rememberCleanupFailureLocked(server.Name, err)
+		session = nil
+	} else {
+		now := time.Now()
+		session.CreatedAt, session.LastUsedAt = now, now
+		session.inFlight = 1
+		sm.sessions[server.Name] = session
+	}
+	pending.err = err
+	delete(sm.creating, server.Name)
+	close(pending.done)
+	sm.mu.Unlock()
+	return session, err
+}
+
+func (sm *SessionManager) release(session *ManagedSession) {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
+	session.inFlight--
+	session.LastUsedAt = time.Now()
+}
 
-	for name, session := range sm.sessions {
-		if session.Client != nil {
-			if err := session.Client.Close(); err != nil {
-				log.Printf("[SessionManager] Error closing session for server '%s': %v", name, err)
+func (s *ManagedSession) close() error {
+	if s.cancel != nil {
+		s.cancel()
+	}
+	if s.Client != nil {
+		closer := registrationClientCloser{client: s.Client}
+		if err := closer.close(); err != nil {
+			return &ConnectionCleanupError{Err: err}
+		}
+	}
+	return nil
+}
+
+func (sm *SessionManager) rememberCleanupFailureLocked(name string, err error) {
+	var failure *ConnectionCleanupError
+	if errors.As(err, &failure) {
+		log.Printf("[SessionManager] Error closing session for server %q: %v", name, failure.Err)
+		sm.closeFailures[name] = errors.Join(sm.closeFailures[name], failure.Err)
+	}
+}
+
+func (t *sessionTransition) wait(ctx context.Context) error {
+	select {
+	case <-t.done:
+		return t.err
+	case <-ctx.Done():
+		// Prefer a known close outcome when completion and cancellation race.
+		select {
+		case <-t.done:
+			return t.err
+		default:
+			return ctx.Err()
+		}
+	}
+}
+
+// closeSession starts one retirement per name and shares its outcome with
+// concurrent closers. The optional predicate is evaluated under the same lock
+// that protects session acquisition, so a stale caller cannot retire a replacement.
+func (sm *SessionManager) closeSession(ctx context.Context, name string, shouldClose func(*ManagedSession) bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if ctx.Done() == nil {
+		sm.mu.Lock()
+	} else {
+		for !sm.mu.TryLock() {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(5 * time.Millisecond):
 			}
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		sm.mu.Unlock()
+		return err
+	}
+	session := sm.sessions[name]
+	if shouldClose != nil && (session == nil || !shouldClose(session)) {
+		sm.mu.Unlock()
+		return nil
+	}
+	if pending := sm.closing[name]; pending != nil {
+		sm.mu.Unlock()
+		return pending.wait(ctx)
+	}
+	if session == nil && len(sm.starts[name]) == 0 {
+		err := sm.cleanupErrorLocked(name)
+		sm.mu.Unlock()
+		return err
+	}
+	if len(sm.starts[name]) == 0 && sm.closeFailures[name] != nil {
+		err := sm.cleanupErrorLocked(name)
+		sm.mu.Unlock()
+		return err
+	}
+
+	pending := &sessionTransition{done: make(chan struct{})}
+	sm.closing[name] = pending
+	starts := make([]<-chan struct{}, 0, len(sm.starts[name]))
+	for start := range sm.starts[name] {
+		start.cancel()
+		starts = append(starts, start.done)
+	}
+	sm.mu.Unlock()
+
+	if len(starts) == 0 {
+		sm.finishClose(name, pending, nil)
+		return pending.err
+	}
+	go sm.finishClose(name, pending, starts)
+	return pending.wait(ctx)
+}
+
+func (sm *SessionManager) finishClose(name string, pending *sessionTransition, starts []<-chan struct{}) {
+	for _, done := range starts {
+		<-done
+	}
+
+	sm.mu.RLock()
+	session := sm.sessions[name]
+	sm.mu.RUnlock()
+	var err error
+	if session != nil {
+		err = session.close()
+	}
+
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	if err == nil {
 		delete(sm.sessions, name)
+	} else {
+		sm.rememberCleanupFailureLocked(name, err)
 	}
-
-	log.Printf("[SessionManager] Closed all sessions")
+	pending.err = sm.cleanupErrorLocked(name)
+	delete(sm.closing, name)
+	close(pending.done)
 }
 
-// Shutdown stops the cleanup routine and closes all sessions.
+func (sm *SessionManager) cleanupErrorLocked(name string) error {
+	if err := sm.closeFailures[name]; err != nil {
+		return &ConnectionCleanupError{Err: err}
+	}
+	return nil
+}
+
+func (sm *SessionManager) CloseSession(serverName string) error {
+	return sm.closeSession(context.Background(), serverName, nil)
+}
+
+func (sm *SessionManager) InvalidateSession(serverName string, reason string) error {
+	log.Printf("[SessionManager] Invalidating unhealthy session for server %q: %s", serverName, reason)
+	return sm.CloseSession(serverName)
+}
+
+func (sm *SessionManager) InvalidateSessionIfMatch(serverName string, failingClient *client.Client, reason string) error {
+	return sm.closeSession(context.Background(), serverName, func(session *ManagedSession) bool {
+		if session.Client != failingClient {
+			return false
+		}
+		log.Printf("[SessionManager] Invalidating unhealthy session for server %q: %s", serverName, reason)
+		return true
+	})
+}
+
+func (sm *SessionManager) CloseAllSessions() error {
+	sm.mu.RLock()
+	names := make(map[string]struct{}, len(sm.sessions))
+	for name := range sm.sessions {
+		names[name] = struct{}{}
+	}
+	for name := range sm.starts {
+		names[name] = struct{}{}
+	}
+	for name := range sm.closing {
+		names[name] = struct{}{}
+	}
+	for name := range sm.closeFailures {
+		names[name] = struct{}{}
+	}
+	sm.mu.RUnlock()
+
+	var err error
+	for name := range names {
+		err = errors.Join(err, sm.CloseSession(name))
+	}
+	return err
+}
+
 func (sm *SessionManager) Shutdown() {
-	// Stop the cleanup routine
-	if sm.cleanupTicker != nil {
+	sm.mu.Lock()
+	if !sm.stopped {
+		sm.stopped = true
 		close(sm.cleanupStopChan)
 	}
-
-	// Close all sessions
-	sm.CloseAllSessions()
+	sm.mu.Unlock()
+	_ = sm.CloseAllSessions()
 }
 
-// HasSession returns true if a session exists for the given server.
 func (sm *SessionManager) HasSession(serverName string) bool {
 	sm.mu.RLock()
 	defer sm.mu.RUnlock()
@@ -183,52 +453,45 @@ func (sm *SessionManager) HasSession(serverName string) bool {
 	return exists
 }
 
-// SessionCount returns the number of active sessions.
 func (sm *SessionManager) SessionCount() int {
 	sm.mu.RLock()
 	defer sm.mu.RUnlock()
 	return len(sm.sessions)
 }
 
-// startCleanupRoutine starts a background goroutine that periodically cleans up idle sessions.
 func (sm *SessionManager) startCleanupRoutine() {
 	sm.cleanupTicker = time.NewTicker(time.Duration(sessionCleanupIntervalSec) * time.Second)
-
 	go func() {
+		defer sm.cleanupTicker.Stop()
 		for {
 			select {
 			case <-sm.cleanupTicker.C:
 				sm.cleanupIdleSessions()
 			case <-sm.cleanupStopChan:
-				sm.cleanupTicker.Stop()
 				return
 			}
 		}
 	}()
 }
 
-// cleanupIdleSessions closes sessions that have been idle for longer than the idle timeout.
 func (sm *SessionManager) cleanupIdleSessions() {
-	sm.mu.Lock()
-	defer sm.mu.Unlock()
-
 	if sm.idleTimeoutSec == 0 {
-		return // No timeout configured
+		return
 	}
-
 	now := time.Now()
-	idleThreshold := time.Duration(sm.idleTimeoutSec) * time.Second
-
+	threshold := time.Duration(sm.idleTimeoutSec) * time.Second
+	sm.mu.RLock()
+	var expired []string
 	for name, session := range sm.sessions {
-		if now.Sub(session.LastUsedAt) > idleThreshold {
-			log.Printf("[SessionManager] Closing idle session for server '%s' (idle for %v)", name, now.Sub(session.LastUsedAt))
-			if session.Client != nil {
-				if err := session.Client.Close(); err != nil {
-					log.Printf("[SessionManager] Error closing session for server '%s': %v", name, err)
-				}
-			}
-			delete(sm.sessions, name)
+		if session.inFlight == 0 && now.Sub(session.LastUsedAt) > threshold {
+			expired = append(expired, name)
 		}
+	}
+	sm.mu.RUnlock()
+	for _, name := range expired {
+		_ = sm.closeSession(context.Background(), name, func(s *ManagedSession) bool {
+			return s.inFlight == 0 && len(sm.starts[name]) == 0 && now.Sub(s.LastUsedAt) > threshold
+		})
 	}
 }
 
@@ -239,11 +502,21 @@ func createMcpServerConnectionWithDB(
 	initReqTimeoutSec int,
 	useStoredUpstreamAuth bool,
 ) (*client.Client, error) {
+	return createMcpServerConnectionWithLifetime(ctx, ctx, db, s, initReqTimeoutSec, useStoredUpstreamAuth)
+}
+
+func createMcpServerConnectionWithLifetime(
+	ctx, lifetime context.Context,
+	db *gorm.DB,
+	s *model.McpServer,
+	initReqTimeoutSec int,
+	useStoredUpstreamAuth bool,
+) (*client.Client, error) {
 	switch s.Transport {
 	case types.TransportStreamableHTTP:
 		return createHTTPMcpServerConn(ctx, db, s, initReqTimeoutSec, useStoredUpstreamAuth)
 	case types.TransportSSE:
-		return createSSEMcpServerConn(ctx, db, s, useStoredUpstreamAuth)
+		return createSSEMcpServerConn(ctx, lifetime, db, s, initReqTimeoutSec, useStoredUpstreamAuth)
 	case types.TransportStdio:
 		return runStdioServer(ctx, s, initReqTimeoutSec)
 	default:

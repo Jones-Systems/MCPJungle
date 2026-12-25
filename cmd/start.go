@@ -628,10 +628,11 @@ func runStartServer(cmd *cobra.Command, args []string) error {
 
 	cancelRequests()
 	drainCtx, drainCancel := context.WithTimeout(context.Background(), 50*time.Second)
+	transportErr := s.Shutdown(drainCtx)
 	drainErr := mcpService.ShutdownRegistrations(drainCtx)
 	drainCancel()
 	if drainErr != nil {
-		return fmt.Errorf("registration drain failed; writer guard retained: %w", drainErr)
+		return errors.Join(transportErr, fmt.Errorf("registration drain failed; writer guard retained: %w", drainErr))
 	}
 	// Registration workers are drained before stateful sessions and the writer guard close.
 	mcpService.Shutdown()
@@ -641,7 +642,10 @@ func runStartServer(cmd *cobra.Command, args []string) error {
 	defer cancel()
 
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {
-		return fmt.Errorf("server forced to shutdown: %v", err)
+		return errors.Join(transportErr, fmt.Errorf("server forced to shutdown: %w", err))
+	}
+	if transportErr != nil {
+		return fmt.Errorf("failed to shut down MCP transports: %w", transportErr)
 	}
 
 	log.Println("[server] Server gracefully stopped")
