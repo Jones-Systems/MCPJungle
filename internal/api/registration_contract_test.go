@@ -21,6 +21,7 @@ import (
 	"github.com/mcpjungle/mcpjungle/internal/service/config"
 	"github.com/mcpjungle/mcpjungle/internal/service/mcp"
 	"github.com/mcpjungle/mcpjungle/internal/telemetry"
+	"github.com/mcpjungle/mcpjungle/pkg/types"
 	"gorm.io/gorm"
 )
 
@@ -155,6 +156,58 @@ func TestRegistrationAPIStdioFixture(t *testing.T) {
 		fmt.Println(string(response))
 	}
 	os.Exit(0)
+}
+
+// A forced legacy create used to delete the managed server and then fail with name_fenced.
+func TestForcedLegacyCreateKeepsManagedServer(t *testing.T) {
+	r := registrationAPIFixture(t, true, func(db *gorm.DB) {
+		managed, err := model.NewStdioServer("managed", "", "/bin/backend", nil, nil, "stateless")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = db.Create(managed).Error; err != nil {
+			t.Fatal(err)
+		}
+		definition, err := mcp.NormalizeRegistration(&types.RegisterServerInput{Name: "managed", Transport: "stdio", Command: "/bin/backend"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = db.Create(&model.RegistrationLifecycle{Name: "managed", Definition: definition, ServerID: managed.ID, State: "ready"}).Error; err != nil {
+			t.Fatal(err)
+		}
+	})
+	w := registrationAPIRequest(r, http.MethodPost, "/api/v0/servers?force=true", `{"name":"managed","transport":"stdio","command":"/bin/other"}`)
+	if w.Code != http.StatusConflict || !bytes.Contains(w.Body.Bytes(), []byte("registration_inflight")) {
+		t.Errorf("forced create status=%d body=%s", w.Code, w.Body)
+	}
+	w = registrationAPIRequest(r, http.MethodGet, "/api/v0/servers", "")
+	if !bytes.Contains(w.Body.Bytes(), []byte("/bin/backend")) {
+		t.Fatalf("forced create destroyed the managed server: %s", w.Body)
+	}
+}
+
+func TestRegistrationConflictStatusMatchesOnEveryRoute(t *testing.T) {
+	definition := `{"name":"pending","transport":"stdio","command":"/bin/a"}`
+	r := registrationAPIFixture(t, true, func(db *gorm.DB) {
+		canonical, err := mcp.NormalizeRegistration(&types.RegisterServerInput{Name: "pending", Transport: "stdio", Command: "/bin/a"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = db.Create(&model.RegistrationLifecycle{Name: "pending", Definition: canonical, State: "reserved", Fenced: true, CleanupPending: true}).Error; err != nil {
+			t.Fatal(err)
+		}
+	})
+	for _, tc := range []struct{ method, path, body, code string }{
+		{http.MethodPost, "/api/v0/servers/pending/resolve", `{"registration":` + definition + `}`, "cleanup_pending"},
+		{http.MethodDelete, "/api/v0/servers/pending", "", "cleanup_pending"},
+		{http.MethodPost, "/api/v0/servers?registration_contract=1", definition, "name_fenced"},
+		{http.MethodPost, "/api/v0/servers", definition, "name_fenced"},
+	} {
+		w := registrationAPIRequest(r, tc.method, tc.path, tc.body)
+		if w.Code != http.StatusConflict || w.Body.String() != `{"error":"`+tc.code+`"}` {
+			t.Errorf("%s %s status=%d body=%s", tc.method, tc.path, w.Code, w.Body)
+		}
+	}
 }
 
 func TestRegistrationHTTPDisconnectDrainsDiscovery(t *testing.T) {

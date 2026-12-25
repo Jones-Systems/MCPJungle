@@ -1,7 +1,10 @@
 package mcp
 
 import (
+	"errors"
 	"testing"
+
+	"github.com/mcpjungle/mcpjungle/pkg/apierrors"
 )
 
 func TestRegistrationDefinitionStrictNormalization(t *testing.T) {
@@ -53,5 +56,22 @@ func TestRegistrationDefinitionStrictNormalization(t *testing.T) {
 	}
 	if _, _, err := DecodeRegistrationJSON([]byte(`{"registration":`+string(minimal)+`,"extra":1}`), true); err == nil {
 		t.Fatal("resolve accepted extra field")
+	}
+}
+
+func TestRegistrationDefinitionRejectsUnlaunchableCreate(t *testing.T) {
+	for _, definition := range []string{
+		`{"name":"x","transport":"stdio","command":"/bin/a\u0000"}`,
+		`{"name":"x","transport":"stdio","command":"/bin/a","args":["b\u0000"]}`,
+		`{"name":"x","transport":"stdio","command":"/bin/a","env":{"A":"b\u0000"}}`,
+		`{"name":"x","transport":"stdio","command":"/bin/a","env":{"A\u0000":"b"}}`,
+		`{"name":"x","transport":"stdio","command":"/bin/a","env":{"A=b":"c"}}`,
+	} {
+		if _, _, err := DecodeRegistrationJSON([]byte(definition), false); !errors.Is(err, apierrors.ErrInvalidInput) {
+			t.Errorf("create accepted %s: %v", definition, err)
+		}
+		if _, _, err := DecodeRegistrationJSON([]byte(`{"registration":`+definition+`}`), true); err != nil {
+			t.Errorf("resolve cannot retire an earlier reservation of %s: %v", definition, err)
+		}
 	}
 }

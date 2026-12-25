@@ -43,6 +43,12 @@ func (s *Server) registerServerHandler() gin.HandlerFunc {
 		}
 
 		if force {
+			// A managed or retired name can never be registered again, so replacing it would only destroy it.
+			if err := s.mcpService.CheckRegistrationReplaceable(c.Request.Context(), input.Name); err != nil {
+				registrationContractError(c, err)
+				return
+			}
+
 			// If "force" option is set, we check if a server with the same name already exists. If it does, we deregister it before registering the new one.
 			if _, err := s.mcpService.GetMcpServer(input.Name); err == nil {
 				log.Printf("[INFO] force=true: deregistering existing MCP server %s before re-registration", input.Name)
@@ -85,7 +91,7 @@ func (s *Server) registerServerHandler() gin.HandlerFunc {
 				return
 			}
 
-			handleServiceError(c, err)
+			registrationContractError(c, err)
 			return
 		}
 
@@ -168,7 +174,7 @@ func (s *Server) deregisterServerHandler() gin.HandlerFunc {
 		name := c.Param("name")
 
 		if err := s.mcpService.DeregisterMcpServerContext(c.Request.Context(), name); err != nil {
-			handleServiceError(c, err)
+			registrationContractError(c, err)
 			return
 		}
 

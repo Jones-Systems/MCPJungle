@@ -2,11 +2,13 @@ package mcp
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/mcpjungle/mcpjungle/pkg/apierrors"
@@ -143,8 +145,31 @@ func DecodeRegistrationJSON(data []byte, resolve bool) (*types.RegisterServerInp
 	if input.SessionMode == "" {
 		input.SessionMode = string(types.SessionModeStateless)
 	}
+	// Resolve must still accept a definition that was reserved before this check existed.
+	if !resolve {
+		if err := validateProcessInput(input); err != nil {
+			return nil, "", err
+		}
+	}
 	definition, err := NormalizeRegistration(input)
 	return input, definition, err
+}
+
+// validateProcessInput rejects strings no process can receive, before a create reserves its name for good.
+func validateProcessInput(input *types.RegisterServerInput) error {
+	values := append([]string{input.Command}, input.Args...)
+	for key, value := range input.Env {
+		if strings.Contains(key, "=") {
+			return fmt.Errorf("env name %q must not contain '=': %w", key, apierrors.ErrInvalidInput)
+		}
+		values = append(values, key, value)
+	}
+	for _, value := range values {
+		if strings.ContainsRune(value, 0) {
+			return fmt.Errorf("command, args and env must not contain NUL: %w", apierrors.ErrInvalidInput)
+		}
+	}
+	return nil
 }
 
 func NormalizeRegistration(input *types.RegisterServerInput) (string, error) {
@@ -193,6 +218,22 @@ func NormalizeRegistration(input *types.RegisterServerInput) (string, error) {
 	}{input.Name, input.Transport, input.Command, args, env, string(mode), input.Description}
 	data, err := json.Marshal(canonical)
 	return string(data), err
+}
+
+// CheckRegistrationReplaceable reports a conflict when name has a lifecycle row. Such a name is fenced
+// for good once it is deleted, so a delete-then-create replacement would only destroy it.
+func (m *MCPService) CheckRegistrationReplaceable(ctx context.Context, name string) error {
+	if m.registration == nil || !m.registration.storage {
+		return nil
+	}
+	row, err := m.lifecycle(ctx, name)
+	if err != nil || row == nil {
+		return err
+	}
+	if row.Fenced {
+		return conflict("name_fenced")
+	}
+	return conflict("registration_inflight")
 }
 
 func validateRegistrationUnicode(data []byte) error {
