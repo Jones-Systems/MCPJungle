@@ -753,21 +753,23 @@ export default function App() {
       return;
     }
 
-    let cancelled = false
+    const controller = new AbortController();
+    let timer: number | undefined;
     const sessionID = registerOAuth.authorization.session_id
 
     async function pollOAuthSession() {
       try {
-        const response = await api.getOAuthSession(sessionID)
-        if (cancelled) {
+        const response = await api.getOAuthSession(sessionID, controller.signal)
+        if (controller.signal.aborted) {
           return
         }
         if (response.status === "pending") {
+          timer = window.setTimeout(() => void pollOAuthSession(), 2000);
           return
         }
         if (response.status === "completed") {
           await loadDashboardData(true)
-          if (cancelled) {
+          if (controller.signal.aborted) {
             return
           }
           setFeedback({
@@ -788,7 +790,7 @@ export default function App() {
             : current,
         )
       } catch (error) {
-        if (cancelled) {
+        if (controller.signal.aborted) {
           return
         }
         const message = error instanceof Error ? error.message : "Failed to check OAuth authorization state."
@@ -805,13 +807,9 @@ export default function App() {
     }
 
     void pollOAuthSession()
-    const timer = window.setInterval(() => {
-      void pollOAuthSession()
-    }, 2000)
-
     return () => {
-      cancelled = true
-      window.clearInterval(timer)
+      controller.abort();
+      window.clearTimeout(timer);
     }
   }, [registerOAuth?.authorization.session_id, registerOAuth?.hasOpenedBrowser])
 

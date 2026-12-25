@@ -42,8 +42,8 @@ func (s *Server) registerServerHandler() gin.HandlerFunc {
 			return
 		}
 
-		if force {
-			// If "force" option is set, we check if a server with the same name already exists. If it does, we deregister it before registering the new one.
+		if force && server.Transport == types.TransportStdio {
+			// Remote replacement keeps the old registration until the new upstream is verified.
 			if _, err := s.mcpService.GetMcpServer(input.Name); err == nil {
 				log.Printf("[INFO] force=true: deregistering existing MCP server %s before re-registration", input.Name)
 				if err := s.mcpService.DeregisterMcpServer(input.Name); err != nil {
@@ -85,7 +85,7 @@ func (s *Server) registerServerHandler() gin.HandlerFunc {
 				return
 			}
 
-			handleServiceError(c, err)
+			registrationContractError(c, err)
 			return
 		}
 
@@ -128,7 +128,7 @@ func (s *Server) completeUpstreamOAuthSessionHandler() gin.HandlerFunc {
 
 		server, err := s.mcpService.CompleteUpstreamOAuthSession(c.Request.Context(), sessionID, input.Code, input.State)
 		if err != nil {
-			handleServiceError(c, err)
+			registrationContractError(c, err)
 			return
 		}
 
@@ -347,7 +347,7 @@ func (s *Server) getServerConfigsHandler() gin.HandlerFunc {
 				servers[i].BearerToken = conf.BearerToken
 			}
 
-			if oauthToken, err := s.mcpService.GetUpstreamOAuthToken(record.Name); err == nil {
+			if oauthToken, err := s.mcpService.GetUpstreamOAuthCredentialsForServer(c.Request.Context(), &record); err == nil && oauthToken != nil {
 				servers[i].OAuthRedirectURI = oauthToken.RedirectURI
 				servers[i].OAuthClientID = oauthToken.ClientID
 				servers[i].OAuthClientSecret = oauthToken.ClientSecret

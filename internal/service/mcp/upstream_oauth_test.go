@@ -29,7 +29,7 @@ type mockOAuthUpstream struct {
 	lastRegisterBody map[string]any
 }
 
-func newMockOAuthUpstream(t *testing.T) *mockOAuthUpstream {
+func newMockOAuthUpstream(t *testing.T, middleware ...func(http.Handler) http.Handler) *mockOAuthUpstream {
 	t.Helper()
 
 	upstreamMCP := mcpserver.NewMCPServer("oauth-upstream", "0.1.0")
@@ -111,7 +111,11 @@ func newMockOAuthUpstream(t *testing.T) *mockOAuthUpstream {
 		streamable.ServeHTTP(w, r)
 	}))
 
-	mock.server = httptest.NewServer(mux)
+	var handler http.Handler = mux
+	for _, wrap := range middleware {
+		handler = wrap(handler)
+	}
+	mock.server = httptest.NewServer(handler)
 	t.Cleanup(mock.server.Close)
 	return mock
 }

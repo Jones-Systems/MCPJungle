@@ -52,8 +52,8 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     }),
-  getOAuthSession: (sessionID: string) =>
-    requestJSON<DashboardOAuthSessionResponse>(`/api/dashboard/oauth/session/${encodeURIComponent(sessionID)}`),
+  getOAuthSession: (sessionID: string, signal?: AbortSignal) =>
+    requestJSON<DashboardOAuthSessionResponse>(`/api/dashboard/oauth/session/${encodeURIComponent(sessionID)}`, { signal }),
   createToolGroup: (body: DashboardCreateToolGroupInput) =>
     requestJSON("/api/dashboard/tool-groups", {
       method: "POST",
@@ -75,15 +75,15 @@ export const api = {
       body: JSON.stringify({ enabled }),
     }),
   setToolEnabled: (name: string, enabled: boolean) =>
-    requestJSON(`/api/dashboard/tools/${encodeURIComponent(name)}/enabled`, {
+    requestJSON("/api/dashboard/tools/enabled", {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ enabled }),
+      body: JSON.stringify({ name, enabled }),
     }),
   setPromptEnabled: (name: string, enabled: boolean) =>
-    requestJSON(`/api/dashboard/prompts/${encodeURIComponent(name)}/enabled`, {
+    requestJSON("/api/dashboard/prompts/enabled", {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ enabled }),
+      body: JSON.stringify({ name, enabled }),
     }),
 };

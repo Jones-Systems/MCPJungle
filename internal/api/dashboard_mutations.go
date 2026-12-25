@@ -2,6 +2,7 @@ package api
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"time"
 
@@ -12,7 +13,8 @@ import (
 )
 
 type dashboardToggleRequest struct {
-	Enabled bool `json:"enabled"`
+	Name    string `json:"name"`
+	Enabled bool   `json:"enabled"`
 }
 
 type dashboardRegisterServerResponse struct {
@@ -45,13 +47,10 @@ func (s *Server) dashboardRegisterServerHandler() gin.HandlerFunc {
 			return
 		}
 
-		err = s.mcpService.RegisterMcpServerWithOAuthSupport(c, &input, server, false, "dashboard")
-		if err != nil {
-			if errors.Is(err, apierrors.ErrUpstreamOAuthRequired) {
-				input.OAuthRedirectURI = requestBaseURL(c) + "/api/dashboard/oauth/callback"
-				err = s.mcpService.RegisterMcpServerWithOAuthSupport(c, &input, server, false, "dashboard")
-			}
+		if input.OAuthRedirectURI == "" {
+			input.OAuthRedirectURI = requestBaseURL(c) + "/api/dashboard/oauth/callback"
 		}
+		err = s.mcpService.RegisterMcpServerWithOAuthSupport(c.Request.Context(), &input, server, false, "dashboard")
 		if err != nil {
 			var oauthErr *mcp.UpstreamOAuthAuthorizationPendingError
 			if errors.As(err, &oauthErr) {
@@ -64,7 +63,7 @@ func (s *Server) dashboardRegisterServerHandler() gin.HandlerFunc {
 				})
 				return
 			}
-			handleServiceError(c, err)
+			registrationContractError(c, err)
 			return
 		}
 
@@ -112,8 +111,11 @@ func (s *Server) dashboardSetToolEnabledHandler() gin.HandlerFunc {
 			return
 		}
 
-		entity := c.Param("name")
-		var err error
+		entity, err := dashboardToggleName(c, input)
+		if err != nil {
+			handleServiceError(c, err)
+			return
+		}
 		if input.Enabled {
 			_, err = s.mcpService.EnableTools(entity)
 		} else {
@@ -136,8 +138,11 @@ func (s *Server) dashboardSetPromptEnabledHandler() gin.HandlerFunc {
 			return
 		}
 
-		entity := c.Param("name")
-		var err error
+		entity, err := dashboardToggleName(c, input)
+		if err != nil {
+			handleServiceError(c, err)
+			return
+		}
 		if input.Enabled {
 			_, err = s.mcpService.EnablePrompts(entity)
 		} else {
@@ -150,4 +155,14 @@ func (s *Server) dashboardSetPromptEnabledHandler() gin.HandlerFunc {
 
 		c.JSON(http.StatusOK, gin.H{"name": entity, "enabled": input.Enabled})
 	}
+}
+
+func dashboardToggleName(c *gin.Context, input dashboardToggleRequest) (string, error) {
+	if name := c.Param("name"); name != "" {
+		return name, nil
+	}
+	if input.Name == "" {
+		return "", fmt.Errorf("name is required: %w", apierrors.ErrInvalidInput)
+	}
+	return input.Name, nil
 }

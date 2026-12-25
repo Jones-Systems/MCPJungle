@@ -1,0 +1,456 @@
+package mcp
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"net/url"
+	"strings"
+	"time"
+
+	mcpgoclient "github.com/mark3labs/mcp-go/client"
+	mcpgotransport "github.com/mark3labs/mcp-go/client/transport"
+	protocol "github.com/mark3labs/mcp-go/mcp"
+	"github.com/mcpjungle/mcpjungle/internal/model"
+	"github.com/mcpjungle/mcpjungle/pkg/types"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+)
+
+func upstreamOAuthURL(server *model.McpServer) (string, error) {
+	var rawURL string
+	switch server.Transport {
+	case types.TransportStreamableHTTP:
+		conf, err := server.GetStreamableHTTPConfig()
+		if err != nil {
+			return "", err
+		}
+		rawURL = conf.URL
+	case types.TransportSSE:
+		conf, err := server.GetSSEConfig()
+		if err != nil {
+			return "", err
+		}
+		rawURL = conf.URL
+	default:
+		return "", fmt.Errorf("unsupported transport type for OAuth: %s", server.Transport)
+	}
+	if err := validateURL(rawURL); err != nil {
+		return "", err
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return "", err
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	host, port := u.Hostname(), u.Port()
+	// Host and default ports do not change the origin. Keep the escaped path
+	// and raw query because an upstream can route on either one.
+	if !strings.Contains(host, "%") {
+		host = strings.ToLower(host)
+	}
+	switch {
+	case port != "" && !(u.Scheme == "http" && port == "80") && !(u.Scheme == "https" && port == "443"):
+		u.Host = net.JoinHostPort(host, port)
+	case strings.Contains(host, ":"):
+		u.Host = "[" + host + "]"
+	default:
+		u.Host = host
+	}
+	if u.Path == "" {
+		u.Path = "/"
+	}
+	u.Fragment, u.RawFragment = "", ""
+	return u.String(), nil
+}
+
+func (m *MCPService) registerUpstreamMcpServer(ctx context.Context, input *types.RegisterServerInput, server *model.McpServer, force bool, initiatedBy string) (resultErr error) {
+	if err := validateServerName(server.Name); err != nil {
+		return err
+	}
+	target, err := upstreamOAuthURL(server)
+	if err != nil {
+		return err
+	}
+	ctx, worker, err := m.beginRegistration(ctx, server.Name, "", false)
+	if err != nil {
+		return err
+	}
+	defer func() { m.finishRegistration(server.Name, worker, false, resultErr) }()
+	session, err := m.reserveUpstreamOAuthName(ctx, server, target, force, initiatedBy)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		var pending *UpstreamOAuthAuthorizationPendingError
+		if resultErr == nil || errors.As(resultErr, &pending) {
+			return
+		}
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), oauthCleanupTimeout)
+		defer cancel()
+		if err := oauthAttempt(m.db.WithContext(cleanupCtx), session).Where("state = ''").
+			Delete(&model.UpstreamOAuthPendingSession{}).Error; err != nil {
+			log.Printf("[WARN] failed to release upstream OAuth name reservation: %v", err)
+		}
+	}()
+	if err := m.acquireCreateSlot(ctx, worker); err != nil {
+		return err
+	}
+	c, err := m.createRegistrationConnection(ctx, server, false)
+	if err != nil {
+		if setOAuthCleanupError(worker, err) || !errors.Is(err, mcpgotransport.ErrUnauthorized) {
+			return err
+		}
+		err = m.bootstrapUpstreamOAuth(ctx, input, server, session, worker)
+		setOAuthCleanupError(worker, err)
+		return err
+	}
+	return m.finishUpstreamRegistration(ctx, server, session, c, nil, worker)
+}
+
+func setOAuthCleanupError(worker *registrationWorker, err error) bool {
+	var cleanup *ConnectionCleanupError
+	if errors.As(err, &cleanup) {
+		worker.cleanupErr = cleanup
+		return true
+	}
+	return false
+}
+
+func (m *MCPService) reserveUpstreamOAuthName(ctx context.Context, server *model.McpServer, target string, force bool, initiatedBy string) (*model.UpstreamOAuthPendingSession, error) {
+	now := time.Now()
+	if err := m.sweepUpstreamOAuthSessions(ctx, now); err != nil {
+		return nil, err
+	}
+	name := model.UpstreamOAuthPendingSession{ServerName: server.Name}
+	if err := m.expireOAuthSessions(ctx, now, name, 1); err != nil {
+		return nil, err
+	}
+
+	db := m.db.WithContext(ctx)
+	existing, err := findUpstreamRegistration(db, server.Name)
+	if err != nil {
+		return nil, err
+	}
+	if existing != nil && !force {
+		return nil, conflict("name_exists")
+	}
+
+	var pending []model.UpstreamOAuthPendingSession
+	if err := db.Where(&name).Find(&pending).Error; err != nil {
+		return nil, err
+	}
+	for _, attempt := range pending {
+		if attempt.UpstreamURL != "" || attempt.ClaimedUntil != nil {
+			return nil, conflict("registration_inflight")
+		}
+		var input types.RegisterServerInput
+		if json.Unmarshal(attempt.ServerInput, &input) == nil {
+			if _, _, err := oauthServerFromInput(&input, &attempt); err == nil {
+				return nil, conflict("registration_inflight")
+			}
+		}
+		// Legacy rows with unusable registration input cannot be resumed.
+		if err := db.Transaction(func(tx *gorm.DB) error {
+			row := oauthAttempt(tx, &attempt).Where("claimed_until IS NULL")
+			return consumeOAuthSession(tx, row, &attempt, OAuthSessionFailed, now)
+		}); err != nil {
+			return nil, err
+		}
+	}
+
+	sessionID, err := generateOAuthSessionID()
+	if err != nil {
+		return nil, fmt.Errorf("failed to generate OAuth session ID: %w", err)
+	}
+	deadline, _ := ctx.Deadline()
+	session := &model.UpstreamOAuthPendingSession{
+		SessionID: sessionID, ServerName: server.Name, Transport: server.Transport, UpstreamURL: target,
+		ServerInput: []byte("{}"), Force: force, InitiatedBy: initiatedBy, ExpiresAt: deadline,
+	}
+	if existing != nil {
+		session.ReplaceServerID = existing.ID
+		session.ReplaceServerCreatedAt = &existing.CreatedAt
+	}
+	result := db.Clauses(clause.OnConflict{DoNothing: true}).Create(session)
+	if result.Error != nil {
+		return nil, result.Error
+	}
+	if result.RowsAffected != 1 {
+		return nil, conflict("registration_inflight")
+	}
+	return session, nil
+}
+
+func findUpstreamRegistration(db *gorm.DB, name string) (*model.McpServer, error) {
+	var server model.McpServer
+	err := db.Unscoped().Where("name = ?", name).First(&server).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	return &server, err
+}
+
+func matchingOAuthReplacement(db *gorm.DB, session *model.UpstreamOAuthPendingSession) (*model.McpServer, error) {
+	server, err := findUpstreamRegistration(db, session.ServerName)
+	if err != nil {
+		return nil, err
+	}
+	if server == nil && session.ReplaceServerID == 0 {
+		return nil, nil
+	}
+	if server != nil && session.Force && server.ID == session.ReplaceServerID &&
+		session.ReplaceServerCreatedAt != nil && session.ReplaceServerCreatedAt.Equal(server.CreatedAt) {
+		return server, nil
+	}
+	return nil, conflict("definition_mismatch")
+}
+
+func (m *MCPService) finishUpstreamRegistration(ctx context.Context, server *model.McpServer, session *model.UpstreamOAuthPendingSession, c *mcpgoclient.Client, tokens mcpgotransport.TokenStore, worker *registrationWorker) error {
+	closer, stopClose := closeOnContext(ctx, c)
+	defer stopClose()
+	catalog, err := discoverUpstreamCatalog(ctx, server.Name, c)
+	if closeErr := closer.close(); closeErr != nil {
+		cleanup := &ConnectionCleanupError{Err: closeErr}
+		worker.cleanupErr = cleanup
+		return errors.Join(err, cleanup)
+	}
+	if err != nil {
+		return err
+	}
+	target, err := upstreamOAuthURL(server)
+	if err != nil {
+		return err
+	}
+	if server.Name != session.ServerName || server.Transport != session.Transport || target != session.UpstreamURL {
+		return conflict("definition_mismatch")
+	}
+	var credentials *model.UpstreamOAuthToken
+	if tokens != nil {
+		token, err := tokens.GetToken(ctx)
+		if err != nil {
+			return fmt.Errorf("failed to read verified OAuth token: %w", err)
+		}
+		credentials = &model.UpstreamOAuthToken{
+			ServerName: session.ServerName, Transport: session.Transport, UpstreamURL: session.UpstreamURL,
+			ClientID: session.ClientID, ClientSecret: session.ClientSecret, RedirectURI: session.RedirectURI, Scopes: session.Scopes,
+			AccessToken: token.AccessToken, TokenType: token.TokenType, RefreshToken: token.RefreshToken,
+			Scope: token.Scope, ExpiresAt: token.ExpiresAt,
+		}
+	}
+
+	// Closing the previous session can perform upstream I/O. Keep it outside
+	// the publication gate, while this worker still owns the name.
+	if session.ReplaceServerID != 0 {
+		if err := m.closeRegistrationSession(ctx, server.Name); err != nil {
+			return err
+		}
+	}
+	return m.withRegistrationPublication(ctx, server.Name, func() error {
+		var previous *model.McpServer
+		var removed upstreamCatalogNames
+		err := m.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			attempt := oauthAttempt(tx, session)
+			now := time.Now()
+			if credentials != nil {
+				attempt = attempt.Where("state = ? AND claimed_until > ?", session.State, now)
+				if err := consumeOAuthSession(tx, attempt, session, OAuthSessionCompleted, now); err != nil {
+					return err
+				}
+			} else {
+				result := attempt.Where("state = '' AND expires_at > ?", now).Delete(&model.UpstreamOAuthPendingSession{})
+				if result.Error != nil {
+					return result.Error
+				}
+				if result.RowsAffected != 1 {
+					return conflict("oauth_session_unavailable")
+				}
+			}
+
+			var err error
+			previous, err = matchingOAuthReplacement(tx, session)
+			if err != nil {
+				return err
+			}
+			if previous != nil {
+				removed, err = removeUpstreamCatalog(tx, previous)
+				if err != nil {
+					return err
+				}
+			}
+			if err := tx.Unscoped().Where("server_name = ?", server.Name).Delete(&model.UpstreamOAuthToken{}).Error; err != nil {
+				return err
+			}
+			server.Enabled = true
+			if err := tx.Create(server).Error; err != nil {
+				return err
+			}
+			if err := catalog.save(tx, server); err != nil {
+				return err
+			}
+			if credentials != nil {
+				credentials.ServerID = server.ID
+				credentials.ServerCreatedAt = &server.CreatedAt
+				return tx.Create(credentials).Error
+			}
+			return nil
+		})
+		if err != nil {
+			return fmt.Errorf("failed to register upstream MCP server: %w", err)
+		}
+		if previous != nil {
+			m.unpublishUpstreamCatalog(previous, removed)
+		}
+		m.publishUpstreamCatalog(server, catalog)
+		return nil
+	})
+}
+
+type upstreamCatalog struct {
+	tools     []protocol.Tool
+	prompts   []protocol.Prompt
+	resources []protocol.Resource
+}
+
+func discoverUpstreamCatalog(ctx context.Context, name string, c *mcpgoclient.Client) (upstreamCatalog, error) {
+	tools, err := c.ListTools(ctx, protocol.ListToolsRequest{})
+	if err != nil {
+		return upstreamCatalog{}, fmt.Errorf("failed to fetch tools from MCP server %s: %w", name, err)
+	}
+	catalog := upstreamCatalog{tools: tools.Tools}
+	if c.GetServerCapabilities().Prompts != nil {
+		prompts, err := c.ListPrompts(ctx, protocol.ListPromptsRequest{})
+		if err != nil {
+			log.Printf("[WARN] failed to fetch prompts from MCP server %s: %v", name, err)
+		} else {
+			catalog.prompts = prompts.Prompts
+		}
+	}
+	if c.GetServerCapabilities().Resources != nil {
+		resources, err := c.ListResources(ctx, protocol.ListResourcesRequest{})
+		if err != nil {
+			log.Printf("[WARN] failed to fetch resources from MCP server %s: %v", name, err)
+		} else {
+			catalog.resources = resources.Resources
+		}
+	}
+	return catalog, nil
+}
+
+func (catalog *upstreamCatalog) save(tx *gorm.DB, server *model.McpServer) error {
+	for _, tool := range catalog.tools {
+		record, err := managedToolModel(tool)
+		if err != nil {
+			return err
+		}
+		record.ServerID = server.ID
+		if err := tx.Create(&record).Error; err != nil {
+			return err
+		}
+	}
+	savedPrompts := catalog.prompts[:0]
+	for _, prompt := range catalog.prompts {
+		arguments, _ := json.Marshal(prompt.Arguments)
+		record := &model.Prompt{
+			ServerID: server.ID, Name: prompt.Name, Description: prompt.Description, Arguments: arguments,
+		}
+		if err := tx.Transaction(func(tx *gorm.DB) error { return tx.Create(record).Error }); err != nil {
+			log.Printf("[WARN] failed to register prompt %s for MCP server %s: %v", prompt.Name, server.Name, err)
+			continue
+		}
+		savedPrompts = append(savedPrompts, prompt)
+	}
+	catalog.prompts = savedPrompts
+	savedResources := catalog.resources[:0]
+	for _, resource := range catalog.resources {
+		annotations, _ := json.Marshal(resource.Annotations)
+		metadata, _ := json.Marshal(resource.Meta)
+		record := &model.Resource{
+			ServerID: server.ID, Name: resource.Name, Description: resource.Description, MIMEType: resource.MIMEType,
+			URI: buildResourceURI(server.Name, resource.URI), OriginalURI: resource.URI, Annotations: annotations, Meta: metadata,
+		}
+		if err := tx.Transaction(func(tx *gorm.DB) error { return tx.Create(record).Error }); err != nil {
+			log.Printf("[WARN] failed to register resource %s for MCP server %s: %v", resource.Name, server.Name, err)
+			continue
+		}
+		savedResources = append(savedResources, resource)
+	}
+	catalog.resources = savedResources
+	return nil
+}
+
+type upstreamCatalogNames struct {
+	tools, prompts, resourceURIs []string
+}
+
+func removeUpstreamCatalog(tx *gorm.DB, server *model.McpServer) (upstreamCatalogNames, error) {
+	var removed upstreamCatalogNames
+	for _, entity := range []struct {
+		model  any
+		column string
+		names  *[]string
+	}{
+		{&model.Tool{}, "name", &removed.tools},
+		{&model.Prompt{}, "name", &removed.prompts},
+		{&model.Resource{}, "uri", &removed.resourceURIs},
+	} {
+		query := tx.Unscoped().Model(entity.model).Where("server_id = ?", server.ID)
+		if err := query.Pluck(entity.column, entity.names).Error; err != nil {
+			return removed, err
+		}
+		if err := tx.Unscoped().Where("server_id = ?", server.ID).Delete(entity.model).Error; err != nil {
+			return removed, err
+		}
+	}
+	deleted := tx.Unscoped().Where("name = ? AND created_at = ?", server.Name, server.CreatedAt).Delete(server)
+	if deleted.Error != nil {
+		return removed, deleted.Error
+	}
+	if deleted.RowsAffected != 1 {
+		return removed, conflict("definition_mismatch")
+	}
+	return removed, nil
+}
+
+func (m *MCPService) unpublishUpstreamCatalog(server *model.McpServer, removed upstreamCatalogNames) {
+	proxy := m.mcpProxyServer
+	if server.Transport == types.TransportSSE {
+		proxy = m.sseMcpProxyServer
+	}
+	for i, name := range removed.tools {
+		removed.tools[i] = mergeServerToolNames(server.Name, name)
+	}
+	for i, name := range removed.prompts {
+		removed.prompts[i] = mergeServerPromptNames(server.Name, name)
+	}
+	proxy.DeleteTools(removed.tools...)
+	proxy.DeletePrompts(removed.prompts...)
+	proxy.DeleteResources(removed.resourceURIs...)
+	m.deleteToolInstances(removed.tools...)
+	m.notifyToolDeletion(removed.tools...)
+}
+
+func (m *MCPService) publishUpstreamCatalog(server *model.McpServer, catalog upstreamCatalog) {
+	proxy := m.mcpProxyServer
+	if server.Transport == types.TransportSSE {
+		proxy = m.sseMcpProxyServer
+	}
+	for _, tool := range catalog.tools {
+		tool.Name = mergeServerToolNames(server.Name, tool.Name)
+		proxy.AddTool(tool, m.MCPProxyToolCallHandler)
+		m.addToolInstance(tool)
+		m.notifyToolAddition(tool.Name)
+	}
+	for _, prompt := range catalog.prompts {
+		prompt.Name = mergeServerPromptNames(server.Name, prompt.Name)
+		proxy.AddPrompt(prompt, m.mcpProxyPromptHandler)
+	}
+	for _, resource := range catalog.resources {
+		resource.URI = buildResourceURI(server.Name, resource.URI)
+		resource.Name = mergeServerResourceNames(server.Name, resource.Name)
+		proxy.AddResource(resource, m.mcpProxyResourceHandler)
+	}
+}
