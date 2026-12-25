@@ -34,6 +34,9 @@ type ManagedSession struct {
 type SessionManager struct {
 	mu       sync.RWMutex
 	sessions map[string]*ManagedSession // key: server name
+	// busy holds the servers whose session is being created or closed. That work can take as long as
+	// the server does, so it runs without mu and keeps only its own server's callers waiting.
+	busy map[string]chan struct{}
 
 	idleTimeoutSec    int
 	initReqTimeoutSec int
@@ -66,6 +69,7 @@ func NewSessionManager(cfg *SessionManagerConfig) *SessionManager {
 
 	sm := &SessionManager{
 		sessions:          make(map[string]*ManagedSession),
+		busy:              make(map[string]chan struct{}),
 		idleTimeoutSec:    idleTimeout,
 		initReqTimeoutSec: cfg.InitReqTimeoutSec,
 		cleanupStopChan:   make(chan struct{}),
@@ -82,16 +86,56 @@ func NewSessionManager(cfg *SessionManagerConfig) *SessionManager {
 	return sm
 }
 
+// acquire waits until no other goroutine is creating or closing the server's session, then reserves it.
+func (sm *SessionManager) acquire(ctx context.Context, serverName string) error {
+	for {
+		sm.mu.Lock()
+		done, busy := sm.busy[serverName]
+		if !busy {
+			sm.busy[serverName] = make(chan struct{})
+			sm.mu.Unlock()
+			return nil
+		}
+		sm.mu.Unlock()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+// release ends a reservation made by acquire.
+func (sm *SessionManager) release(serverName string) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	close(sm.busy[serverName])
+	delete(sm.busy, serverName)
+}
+
+// useSession returns the server's existing session, if any, and records that it was used.
+func (sm *SessionManager) useSession(serverName string) (*client.Client, bool) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	session, exists := sm.sessions[serverName]
+	if !exists {
+		return nil, false
+	}
+	session.LastUsedAt = time.Now()
+	return session.Client, true
+}
+
 // GetOrCreateSession returns an existing session for the server or creates a new one.
 // This method should only be called for servers with SessionMode set to stateful.
 func (sm *SessionManager) GetOrCreateSession(ctx context.Context, server *model.McpServer) (*client.Client, error) {
-	sm.mu.Lock()
-	defer sm.mu.Unlock()
+	if err := sm.acquire(ctx, server.Name); err != nil {
+		return nil, err
+	}
+	defer sm.release(server.Name)
 
 	// Check if we have an existing session
-	if session, exists := sm.sessions[server.Name]; exists {
-		session.LastUsedAt = time.Now()
-		return session.Client, nil
+	if mcpClient, exists := sm.useSession(server.Name); exists {
+		return mcpClient, nil
 	}
 
 	// Create a new session
@@ -100,30 +144,48 @@ func (sm *SessionManager) GetOrCreateSession(ctx context.Context, server *model.
 		return nil, fmt.Errorf("failed to create session for server '%s': %w", server.Name, err)
 	}
 
+	sm.mu.Lock()
 	sm.sessions[server.Name] = &ManagedSession{
 		ServerName: server.Name,
 		Client:     mcpClient,
 		CreatedAt:  time.Now(),
 		LastUsedAt: time.Now(),
 	}
+	sm.mu.Unlock()
 
 	log.Printf("[SessionManager] Created new stateful session for server '%s'", server.Name)
 
 	return mcpClient, nil
 }
 
+// closeSession closes and removes the server's session if it still satisfies matches.
+// It waits for a session that is being created, so that session cannot outlive the close.
+func (sm *SessionManager) closeSession(serverName string, matches func(*ManagedSession) bool) bool {
+	_ = sm.acquire(context.Background(), serverName) // cannot fail without a deadline
+	defer sm.release(serverName)
+
+	sm.mu.RLock()
+	session, exists := sm.sessions[serverName]
+	matched := exists && matches(session)
+	sm.mu.RUnlock()
+	if !matched {
+		return false
+	}
+
+	if session.Client != nil {
+		if err := session.Client.Close(); err != nil {
+			log.Printf("[SessionManager] Error closing session for server '%s': %v", serverName, err)
+		}
+	}
+	sm.mu.Lock()
+	delete(sm.sessions, serverName)
+	sm.mu.Unlock()
+	return true
+}
+
 // CloseSession closes and removes the session for the given server.
 func (sm *SessionManager) CloseSession(serverName string) {
-	sm.mu.Lock()
-	defer sm.mu.Unlock()
-
-	if session, exists := sm.sessions[serverName]; exists {
-		if session.Client != nil {
-			if err := session.Client.Close(); err != nil {
-				log.Printf("[SessionManager] Error closing session for server '%s': %v", serverName, err)
-			}
-		}
-		delete(sm.sessions, serverName)
+	if sm.closeSession(serverName, func(*ManagedSession) bool { return true }) {
 		log.Printf("[SessionManager] Closed session for server '%s'", serverName)
 	}
 }
@@ -132,16 +194,15 @@ func (sm *SessionManager) CloseSession(serverName string) {
 // This is called reactively when a connection error is detected during a tool call.
 // The next call to GetOrCreateSession will create a fresh session.
 func (sm *SessionManager) InvalidateSession(serverName string, reason string) {
-	sm.mu.Lock()
-	defer sm.mu.Unlock()
+	if sm.closeSession(serverName, func(*ManagedSession) bool { return true }) {
+		log.Printf("[SessionManager] Invalidated unhealthy session for server '%s': %s", serverName, reason)
+	}
+}
 
-	if session, exists := sm.sessions[serverName]; exists {
-		if session.Client != nil {
-			if err := session.Client.Close(); err != nil {
-				log.Printf("[SessionManager] Error closing unhealthy session for server '%s': %v", serverName, err)
-			}
-		}
-		delete(sm.sessions, serverName)
+// invalidateClient invalidates the server's session only while it still uses the client that failed.
+// Calls that shared a lost connection fail together, and the slower ones must not close its replacement.
+func (sm *SessionManager) invalidateClient(serverName string, failed *client.Client, reason string) {
+	if sm.closeSession(serverName, func(session *ManagedSession) bool { return session.Client == failed }) {
 		log.Printf("[SessionManager] Invalidated unhealthy session for server '%s': %s", serverName, reason)
 	}
 }
@@ -149,16 +210,18 @@ func (sm *SessionManager) InvalidateSession(serverName string, reason string) {
 // CloseAllSessions closes all managed sessions.
 // This should be called when the MCPJungle server is shutting down.
 func (sm *SessionManager) CloseAllSessions() {
-	sm.mu.Lock()
-	defer sm.mu.Unlock()
+	sm.mu.RLock()
+	names := make([]string, 0, len(sm.sessions)+len(sm.busy))
+	for name := range sm.sessions {
+		names = append(names, name)
+	}
+	for name := range sm.busy {
+		names = append(names, name)
+	}
+	sm.mu.RUnlock()
 
-	for name, session := range sm.sessions {
-		if session.Client != nil {
-			if err := session.Client.Close(); err != nil {
-				log.Printf("[SessionManager] Error closing session for server '%s': %v", name, err)
-			}
-		}
-		delete(sm.sessions, name)
+	for _, name := range names {
+		sm.CloseSession(name)
 	}
 
 	log.Printf("[SessionManager] Closed all sessions")
@@ -209,25 +272,25 @@ func (sm *SessionManager) startCleanupRoutine() {
 
 // cleanupIdleSessions closes sessions that have been idle for longer than the idle timeout.
 func (sm *SessionManager) cleanupIdleSessions() {
-	sm.mu.Lock()
-	defer sm.mu.Unlock()
-
 	if sm.idleTimeoutSec == 0 {
 		return // No timeout configured
 	}
 
-	now := time.Now()
 	idleThreshold := time.Duration(sm.idleTimeoutSec) * time.Second
+	idle := func(session *ManagedSession) bool { return time.Since(session.LastUsedAt) > idleThreshold }
 
+	var names []string
+	sm.mu.RLock()
 	for name, session := range sm.sessions {
-		if now.Sub(session.LastUsedAt) > idleThreshold {
-			log.Printf("[SessionManager] Closing idle session for server '%s' (idle for %v)", name, now.Sub(session.LastUsedAt))
-			if session.Client != nil {
-				if err := session.Client.Close(); err != nil {
-					log.Printf("[SessionManager] Error closing session for server '%s': %v", name, err)
-				}
-			}
-			delete(sm.sessions, name)
+		if idle(session) {
+			names = append(names, name)
+		}
+	}
+	sm.mu.RUnlock()
+
+	for _, name := range names {
+		if sm.closeSession(name, idle) {
+			log.Printf("[SessionManager] Closed idle session for server '%s'", name)
 		}
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"log"
 	"os/exec"
 	"runtime"
+	"sync"
 	"time"
 
 	"github.com/mark3labs/mcp-go/client"
@@ -43,6 +44,7 @@ type registrationCoordinator struct {
 	gate                  chan struct{}
 	createSlot            chan struct{}
 	workers               map[string]*registrationWorker
+	launches              sync.Map // *registrationLaunch to server name; stored only under the gate
 	deleting              map[string]bool
 	enabled               bool
 	storage               bool
@@ -452,6 +454,9 @@ func (m *MCPService) ResolveRegistration(ctx context.Context, name string, input
 		}
 	}
 	r := m.registration
+	if err = r.drainLaunches(ctx, name); err != nil {
+		return "", err
+	}
 	if err = r.lock(ctx); err != nil {
 		return "", err
 	}
@@ -606,6 +611,9 @@ func (m *MCPService) DeregisterMcpServerContext(ctx context.Context, name string
 		}
 	}
 	r := m.registration
+	if err = r.drainLaunches(ctx, name); err != nil {
+		return err
+	}
 	if err = r.lock(ctx); err != nil {
 		return err
 	}
@@ -774,7 +782,7 @@ func (m *MCPService) ShutdownRegistrations(ctx context.Context) error {
 			return w.cleanupErr
 		}
 	}
-	return nil
+	return r.drainLaunches(ctx, "")
 }
 
 func (m *MCPService) reconcileRegistrations() error {
@@ -916,6 +924,9 @@ func (m *MCPService) deregisterLegacyCoordinated(ctx context.Context, name strin
 		if worker.cleanupErr != nil {
 			return worker.cleanupErr
 		}
+	}
+	if err := r.drainLaunches(ctx, name); err != nil {
+		return err
 	}
 	if err := r.lock(ctx); err != nil {
 		return err

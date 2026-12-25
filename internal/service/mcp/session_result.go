@@ -10,6 +10,7 @@ import (
 
 	"github.com/mark3labs/mcp-go/client"
 	"github.com/mcpjungle/mcpjungle/internal/model"
+	"github.com/mcpjungle/mcpjungle/pkg/apierrors"
 	"github.com/mcpjungle/mcpjungle/pkg/types"
 )
 
@@ -60,8 +61,63 @@ func (sr *sessionResult) invalidateOnError(err error) {
 
 	// Check if this looks like a connection error
 	if isConnectionError(err) {
-		sr.sessionManager.InvalidateSession(sr.serverName, err.Error())
+		sr.sessionManager.invalidateClient(sr.serverName, sr.client, err.Error())
 	}
+}
+
+// registrationLaunch is one backend launch in progress for a call.
+type registrationLaunch struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+// beginLaunch admits a launch for a ready server. The launch itself runs outside the gate, so a slow or
+// hung server delays only its own callers. The caller must call finish once the launch has returned.
+func (m *MCPService) beginLaunch(ctx context.Context, name string) (launchCtx context.Context, finish func(), err error) {
+	r := m.registration
+	if err := r.lock(ctx); err != nil {
+		return nil, nil, err
+	}
+	defer r.unlock()
+	if r.stopping {
+		return nil, nil, fmt.Errorf("gateway is shutting down")
+	}
+	if r.deleting[name] {
+		return nil, nil, fmt.Errorf("registration is being deleted: %w", apierrors.ErrNotFound)
+	}
+	if err := m.registrationReady(ctx, name); err != nil {
+		return nil, nil, err
+	}
+	launch := &registrationLaunch{done: make(chan struct{})}
+	// A successful SSE client keeps using this context, so only a drain or the caller's own context ends it.
+	ctx, launch.cancel = context.WithCancel(ctx)
+	r.launches.Store(launch, name)
+	return ctx, func() {
+		r.launches.Delete(launch)
+		close(launch.done)
+	}, nil
+}
+
+// drainLaunches cancels the launches in progress for name, or for every server if name is empty, and waits
+// for them to return. The caller must first stop new ones: by fencing or deleting the name, or by stopping.
+func (r *registrationCoordinator) drainLaunches(ctx context.Context, name string) error {
+	var draining []*registrationLaunch
+	r.launches.Range(func(key, value any) bool {
+		if name == "" || value == name {
+			launch := key.(*registrationLaunch)
+			launch.cancel()
+			draining = append(draining, launch)
+		}
+		return true
+	})
+	for _, launch := range draining {
+		select {
+		case <-launch.done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
 }
 
 // getSession returns a session for the given MCP server.
@@ -69,16 +125,12 @@ func (sr *sessionResult) invalidateOnError(err error) {
 // For stateless servers, it creates a new session that should be closed after use.
 func (m *MCPService) getSession(ctx context.Context, server *model.McpServer) (*sessionResult, error) {
 	if m.registration != nil && m.registration.storage {
-		if err := m.registration.lock(ctx); err != nil {
+		launchCtx, finish, err := m.beginLaunch(ctx, server.Name)
+		if err != nil {
 			return nil, err
 		}
-		defer m.registration.unlock()
-		if m.registration.stopping {
-			return nil, fmt.Errorf("gateway is shutting down")
-		}
-		if err := m.registrationReady(ctx, server.Name); err != nil {
-			return nil, err
-		}
+		defer finish()
+		ctx = launchCtx
 	}
 	if server.SessionMode == types.SessionModeStateful {
 		// Use the session manager for stateful sessions
