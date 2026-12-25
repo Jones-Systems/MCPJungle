@@ -341,6 +341,10 @@ func createHTTPMcpServerConn(
 
 	_, err = initializeHTTPClient(ctx, c, conf.URL, initReqTimeoutSec)
 	if err != nil {
+		if ctx.Err() != nil {
+			// The caller's own limit ended this, so do not suggest raising the init timeout.
+			return nil, fmt.Errorf("initialization request to MCP server was interrupted: %w", ctx.Err())
+		}
 		if errors.Is(err, context.DeadlineExceeded) {
 			return nil, fmt.Errorf(
 				"initialization request to MCP server timed out after %d seconds."+
@@ -420,6 +424,13 @@ func runStdioServerLifetime(ctx context.Context, s *model.McpServer, initReqTime
 		var cmd *exec.Cmd
 		if requestLifetime {
 			cmd = registrationCommandContext(ctx, command, args...)
+			// Wait must report the child's own exit: by default a child that exits cleanly during
+			// cancellation yields ctx.Err(), which looks like failed cleanup of a reaped process.
+			// The SDK Close still escalates and times out if this kill does not end the child.
+			cmd.Cancel = func() error {
+				_ = cmd.Process.Kill()
+				return os.ErrProcessDone
+			}
 		} else {
 			cmd = registrationCommand(command, args...)
 		}
@@ -467,6 +478,10 @@ func runStdioServerLifetime(ctx context.Context, s *model.McpServer, initReqTime
 
 	_, err = c.Initialize(initCtx, initRequest)
 	if err != nil {
+		if ctx.Err() != nil {
+			// The caller's own limit ended this, so do not suggest raising the init timeout.
+			return nil, fmt.Errorf("initialization request to MCP server was interrupted: %w", ctx.Err())
+		}
 		if errors.Is(err, context.DeadlineExceeded) {
 			return nil, fmt.Errorf(
 				"initialization request to MCP server timed out after %d seconds,"+

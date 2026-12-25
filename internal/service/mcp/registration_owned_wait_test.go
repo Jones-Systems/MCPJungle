@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -174,6 +175,36 @@ func TestTransportOwnedRegistrationInitializeCancellationReaps(t *testing.T) {
 	assertOwnedTransportWait(t, commands())
 }
 
+// The launcher exits 0 while cat keeps stdout open, so cancellation always finds an already exited child.
+func TestTransportOwnedRegistrationCancellationAfterCleanExitRetires(t *testing.T) {
+	root, commands := transportOwnedRegistrationHarness(t)
+	m, _ := registrationService(t)
+	s, err := model.NewStdioServer("clean-exit", "", "/bin/sh", []string{"-c", "exec 3<&0; cat <&3 4>&1 >/dev/null & : >launched"}, map[string]string{"HOME": root, "TMPDIR": root}, types.SessionModeStateless)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := registrationInputFor(t, s)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	finished := make(chan error, 1)
+	go func() { finished <- m.RegisterManagedMcpServer(ctx, input, s) }()
+	waitRegistrationFile(t, filepath.Join(root, "launched"))
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	if err = <-finished; err == nil {
+		t.Fatal("canceled registration succeeded")
+	}
+	if m.registration.workers[s.Name] != nil {
+		// The child is reaped; drop the false failure so service teardown can finish.
+		delete(m.registration.workers, s.Name)
+		t.Fatalf("reaped child was recorded as a cleanup failure: %v", err)
+	}
+	assertOwnedTransportWait(t, commands())
+	if outcome, err := m.ResolveRegistration(context.Background(), s.Name, input); err != nil || outcome != "absent" {
+		t.Fatalf("resolve=%s err=%v", outcome, err)
+	}
+}
+
 func TestTransportOwnedRegistrationDiscoveryCancellationReapsAndFences(t *testing.T) {
 	root, commands := transportOwnedRegistrationHarness(t)
 	m, _ := registrationService(t)
@@ -303,6 +334,9 @@ func TestTransportOwnedLongLivedInitializeCancellationReaps(t *testing.T) {
 	if c, err := runStdioServer(ctx, s, 2); err == nil || c != nil {
 		t.Fatal("canceled initialization acknowledged a live session")
 	} else {
+		if !errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "MCP_SERVER_INIT_REQ_TIMEOUT_SEC") {
+			t.Fatalf("caller deadline was reported as the configured init timeout: %v", err)
+		}
 		var cleanup *ConnectionCleanupError
 		if errors.As(err, &cleanup) {
 			t.Fatalf("transport Wait is wait_unknown: %v", err)
