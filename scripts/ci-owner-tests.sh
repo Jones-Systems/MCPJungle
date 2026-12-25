@@ -43,12 +43,19 @@ cp assets/logo.png "$test_root/assets/logo.png"
 export npm_config_cache="$test_root/npm"
 npm ci --prefix "$test_root/web/dashboard"
 npm run build --prefix "$test_root/web/dashboard"
-test ! -e "$dashboard_output"
+if [ -e "$dashboard_output" ]; then
+  printf 'Refusing to replace existing %s; remove it first\n' "$dashboard_output" >&2
+  exit 1
+fi
 dashboard_created=1
 mkdir -p "$dashboard_output"
 cp -R "$test_root/web/dashboard/dist/." "$dashboard_output/"
 if [ "$mode" = go ]; then
-  go test -mod=readonly -count=1 -p=1 -parallel=1 -timeout=5m ./...
+  # Compile on every core first; the packages still run one at a time below,
+  # and go test reports any compile error.
+  env -u GOMAXPROCS go list -mod=readonly -export -test -deps ./... >/dev/null || true
+  # Keep this below the job limit so that a hung test prints its goroutines.
+  go test -mod=readonly -count=1 -p=1 -parallel=1 -timeout=2m ./...
 else
   mkdir -p "$test_root/integration" "$test_root/integration-home"
   git archive HEAD | tar -x -C "$test_root/integration"

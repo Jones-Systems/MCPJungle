@@ -657,6 +657,17 @@ EOF
   fi
 }
 
+# Invoke a tool and fail if the tool itself reports an error: the CLI exits 0 for those.
+invoke_tool() {
+  local output
+  if ! output=$("$BIN_PATH" --registry "$REGISTRY_URL" invoke "$@" 2>&1) || \
+     [[ "$output" == *"The tool returned an error"* ]]; then
+    echo "ERROR: tool invocation failed: $*" >&2
+    echo "$output" >&2
+    exit 1
+  fi
+}
+
 # Always cleanup on exit
 trap cleanup EXIT
 
@@ -740,8 +751,7 @@ log "Listing tools"
 "$BIN_PATH" --registry "$REGISTRY_URL" list tools
 
 log "Invoking context7__resolve-library-id"
-"$BIN_PATH" --registry "$REGISTRY_URL" invoke context7__resolve-library-id \
-  --input '{"libraryName":"lodash"}' >/dev/null
+invoke_tool context7__resolve-library-id --input '{"libraryName":"lodash","query":"lodash"}'
 
 # 7) Test upstream OAuth registration and later authenticated tool calls
 log "Testing upstream OAuth registration flow with a local mock MCP server"
@@ -838,7 +848,7 @@ EOF
 rm -f "$FS_CONFIG"
 unset FS_CONFIG
 
-"$BIN_PATH" --registry "$REGISTRY_URL" invoke filesystem__list_allowed_directories --input '{}' >/dev/null
+invoke_tool filesystem__list_allowed_directories --input '{}'
 
 # 9) Test stateful session mode
 log "Testing stateful session mode (session reuse for faster subsequent calls)"
@@ -862,14 +872,14 @@ unset FS_STATEFUL_CONFIG
 # First call (cold start)
 log "First call to stateful server (cold start)..."
 TIME1_START=$(date +%s%N)
-"$BIN_PATH" --registry "$LOCAL_REGISTRY" invoke fs-stateful__list_allowed_directories --input '{}' >/dev/null
+invoke_tool fs-stateful__list_allowed_directories --input '{}'
 TIME1_END=$(date +%s%N)
 TIME1_MS=$(( (TIME1_END - TIME1_START) / 1000000 ))
 
 # Second call (session reused)
 log "Second call to stateful server (session reused)..."
 TIME2_START=$(date +%s%N)
-"$BIN_PATH" --registry "$LOCAL_REGISTRY" invoke fs-stateful__list_allowed_directories --input '{}' >/dev/null
+invoke_tool fs-stateful__list_allowed_directories --input '{}'
 TIME2_END=$(date +%s%N)
 TIME2_MS=$(( (TIME2_END - TIME2_START) / 1000000 ))
 

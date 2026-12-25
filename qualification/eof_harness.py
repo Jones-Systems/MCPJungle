@@ -74,13 +74,18 @@ def rpc(child, identifier, method, params):
     with selectors.DefaultSelector() as selector:
         selector.register(child.stdout, selectors.EVENT_READ)
         deadline = time.monotonic() + 60
+        line = b""
         while time.monotonic() < deadline:
             if not selector.select(max(0, deadline - time.monotonic())):
                 break
-            line = child.stdout.readline()
-            if not line:
+            # The pipe is unbuffered, so select sees every byte not yet read.
+            byte = child.stdout.read(1)
+            if not byte:
                 raise RuntimeError("frontend exited before response")
-            response = json.loads(line)
+            line += byte
+            if byte != b"\n":
+                continue
+            response, line = json.loads(line), b""
             if response.get("id") == identifier:
                 if "error" in response:
                     raise RuntimeError(str(response["error"]))
@@ -133,7 +138,7 @@ def main():
         config_path.write_text(json.dumps(config))
         env = {"HOME": str(root / "home"), "TMPDIR": str(root / "tmp"), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "PYTHONDONTWRITEBYTECODE": "1", "QUALIFICATION_WORKER_WAITS": str(waits), "QUALIFICATION_GATEWAY_RECEIPTS": str(gateway_receipts)}
         with stderr_path.open("wb") as stderr:
-            child = subprocess.Popen([str(args.python), "-B", "-c", WORKER_OBSERVER, str(args.adapter_script), "--config", str(config_path), "--service", "next-devtools"], cwd=root / "cwd", env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr)
+            child = subprocess.Popen([str(args.python), "-B", "-c", WORKER_OBSERVER, str(args.adapter_script), "--config", str(config_path), "--service", "next-devtools"], cwd=root / "cwd", env=env, bufsize=0, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr)
             receipt["frontend_wait"] = "pending"
             rpc(child, 1, "initialize", {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "owned-eof", "version": "1"}})
             child.stdin.write(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
