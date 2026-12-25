@@ -374,3 +374,70 @@ func TestNewSseMCPServer_AdvertisesCurrentVersion(t *testing.T) {
 		version.GetVersion(),
 	)
 }
+
+// Tool additions run once per tool while tool calls wait for the registration gate, so their cost must not
+// grow with the number of tools and servers in the groups.
+func TestToolAdditionUpdatesMatchingGroupsWithoutLoadingTheirServers(t *testing.T) {
+	db := setupInMemoryDB(t)
+	for _, name := range []string{"server-a", "server-b"} {
+		s, err := model.NewStdioServer(name, "", "echo", nil, nil, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = db.Create(s).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err = db.Create(&model.Tool{ServerID: s.ID, Name: "sum", InputSchema: []byte(`{"type":"object"}`), Enabled: true}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	groups := []struct {
+		group model.ToolGroup
+		want  bool
+	}{
+		{model.ToolGroup{Name: "by-server", IncludedServers: datatypes.JSON(`["server-b","server-a"]`)}, true},
+		{model.ToolGroup{Name: "by-tool", IncludedTools: datatypes.JSON(`["server-a__sum"]`)}, true},
+		{model.ToolGroup{Name: "excluded", IncludedServers: datatypes.JSON(`["server-a"]`), IncludedTools: datatypes.JSON(`["server-a__sum"]`), ExcludedTools: datatypes.JSON(`["server-a__sum"]`)}, false},
+		{model.ToolGroup{Name: "unrelated", IncludedServers: datatypes.JSON(`["server-b"]`)}, false},
+		// A deregistered server in one group must not stop the update of the other groups.
+		{model.ToolGroup{Name: "degraded", IncludedServers: datatypes.JSON(`["missing-server"]`)}, false},
+	}
+	for i := range groups {
+		if err := db.Create(&groups[i].group).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	mcpService := newTestMCPService(t, db)
+	svc, err := NewToolGroupService(db, mcpService)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = mcpService.DisableTools("server-a__sum"); err != nil {
+		t.Fatal(err)
+	}
+
+	toolQueries := 0
+	const callback = "fixture:count-tool-queries"
+	if err = db.Callback().Query().After("gorm:query").Register(callback, func(tx *gorm.DB) {
+		if tx.Statement.Table == "tools" {
+			toolQueries++
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = mcpService.EnableTools("server-a__sum"); err != nil {
+		t.Fatal(err)
+	}
+	if toolQueries != 1 {
+		t.Errorf("enabling one tool ran %d tool queries, want only the lookup of that tool", toolQueries)
+	}
+	for _, g := range groups {
+		proxy, ok := svc.GetToolGroupMCPServer(g.group.Name)
+		if !ok {
+			t.Fatalf("group %s has no proxy", g.group.Name)
+		}
+		if _, got := proxy.ListTools()["server-a__sum"]; got != g.want {
+			t.Errorf("group %s exposes the enabled tool = %v, want %v", g.group.Name, got, g.want)
+		}
+	}
+}

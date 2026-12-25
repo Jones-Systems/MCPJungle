@@ -39,9 +39,14 @@ func managedToolModel(tool protocol.Tool) (model.Tool, error) {
 	return model.Tool{Name: tool.Name, Description: tool.Description, InputSchema: datatypes.JSON(schema), Annotations: annotations, Definition: definition, Enabled: true}, nil
 }
 
+// hiddenRegistrations selects the lifecycle rows whose tools must not be listed or called.
+func (m *MCPService) hiddenRegistrations() *gorm.DB {
+	return m.db.Model(&model.RegistrationLifecycle{}).Where("state <> ? OR fenced = ? OR cleanup_pending = ?", "ready", true, true)
+}
+
 func (m *MCPService) visibleToolsQuery(db *gorm.DB) *gorm.DB {
 	if m.registration != nil && m.registration.storage {
-		return db.Where("server_id NOT IN (?)", m.db.Model(&model.RegistrationLifecycle{}).Select("server_id").Where("state <> ? OR fenced = ? OR cleanup_pending = ?", "ready", true, true))
+		return db.Where("server_id NOT IN (?)", m.hiddenRegistrations().Select("server_id"))
 	}
 	return db
 }
@@ -58,20 +63,30 @@ func (m *MCPService) registrationReady(ctx context.Context, name string) error {
 	}
 	return nil
 }
+
+// registrationToolFilter reads the readiness of all listed servers with one query. If that query fails,
+// it hides every tool instead of exposing one that may be fenced.
 func (m *MCPService) registrationToolFilter(ctx context.Context, tools []protocol.Tool) []protocol.Tool {
 	visible := make([]protocol.Tool, 0, len(tools))
-	allowed := map[string]bool{}
+	hidden := map[string]bool{}
+	if m.registration != nil && m.registration.storage {
+		var servers, blocked []string
+		for _, tool := range tools {
+			name, _, ok := splitServerToolName(tool.Name)
+			// Listings are sorted, so the tools of one server are adjacent.
+			if ok && (len(servers) == 0 || servers[len(servers)-1] != name) {
+				servers = append(servers, name)
+			}
+		}
+		if err := m.hiddenRegistrations().WithContext(ctx).Where("name IN ?", servers).Pluck("name", &blocked).Error; err != nil {
+			return visible
+		}
+		for _, name := range blocked {
+			hidden[name] = true
+		}
+	}
 	for _, tool := range tools {
-		name, _, ok := splitServerToolName(tool.Name)
-		if !ok {
-			continue
-		}
-		ready, found := allowed[name]
-		if !found {
-			ready = m.registrationReady(ctx, name) == nil
-			allowed[name] = ready
-		}
-		if ready {
+		if name, _, ok := splitServerToolName(tool.Name); ok && !hidden[name] {
 			visible = append(visible, tool)
 		}
 	}

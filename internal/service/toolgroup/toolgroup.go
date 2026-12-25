@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"regexp"
+	"slices"
 	"sort"
 	"sync"
 
@@ -430,6 +431,28 @@ func (s *ToolGroupService) handleToolDeletion(tools ...string) {
 	}
 }
 
+// groupIncludesTool reports whether a registered tool belongs to a group, following the same rules as
+// ToolGroup.ResolveEffectiveTools. Callbacks run once per tool while calls wait for the registration gate,
+// so it avoids loading every tool of every server in the group.
+func groupIncludesTool(group *model.ToolGroup, serverName, tool string) (bool, error) {
+	excludedTools, err := group.GetExcludedTools()
+	if err != nil {
+		return false, fmt.Errorf("failed to get excluded tools: %w", err)
+	}
+	includedTools, err := group.GetTools()
+	if err != nil {
+		return false, fmt.Errorf("failed to get included tools: %w", err)
+	}
+	includedServers, err := group.GetServers()
+	if err != nil {
+		return false, fmt.Errorf("failed to get included servers: %w", err)
+	}
+	if slices.Contains(excludedTools, tool) {
+		return false, nil
+	}
+	return slices.Contains(includedTools, tool) || slices.Contains(includedServers, serverName), nil
+}
+
 // handleToolAddition is a callback that is called when a tool is added or (re)enabled in mcpjungle.
 // this callback adds the new tool to MCP proxy servers of all groups that include it.
 func (s *ToolGroupService) handleToolAddition(newTool string) error {
@@ -439,22 +462,22 @@ func (s *ToolGroupService) handleToolAddition(newTool string) error {
 		return fmt.Errorf("failed to list tool groups from DB: %w", err)
 	}
 
+	parentServer, err := s.mcpService.GetToolParentServer(newTool)
+	if err != nil {
+		return fmt.Errorf("failed to get parent MCP server of the tool %s: %w", newTool, err)
+	}
+
 	// find all groups that include the added tool
 	groupsToUpdate := make([]string, 0, len(groups))
 	for i := range groups {
 		name := groups[i].Name
-		groupTools, err := groups[i].ResolveEffectiveTools(s.mcpService)
+		included, err := groupIncludesTool(&groups[i], parentServer.Name, newTool)
 		if err != nil {
 			return fmt.Errorf("failed to resolve effective tools for group %s: %w", name, err)
 		}
-		for _, t := range groupTools {
-			if t != newTool {
-				continue
-			}
+		if included {
 			// current group includes the added tool, so add the tool instance to the group's MCP server
 			groupsToUpdate = append(groupsToUpdate, name)
-			// no need to check other tools in this group anymore, so exit the loop and move on to the next group
-			break
 		}
 	}
 
@@ -462,11 +485,6 @@ func (s *ToolGroupService) handleToolAddition(newTool string) error {
 	if !exists {
 		// this should not happen because the tool should exist if we are in this callback
 		return fmt.Errorf("tool instance %s does not exist", newTool)
-	}
-
-	parentServer, err := s.mcpService.GetToolParentServer(newTool)
-	if err != nil {
-		return fmt.Errorf("failed to get parent MCP server of the tool %s: %w", newTool, err)
 	}
 
 	// add the new tool instance to all relevant MCP proxy servers
