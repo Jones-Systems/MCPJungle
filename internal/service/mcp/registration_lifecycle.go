@@ -2,9 +2,12 @@ package mcp
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
+	"os/exec"
 	"runtime"
 	"time"
 
@@ -623,8 +626,9 @@ func (m *MCPService) DeregisterMcpServerContext(ctx context.Context, name string
 	}
 	if err = m.removeManagedRows(ctx, row); err != nil {
 		// A canceled read or rolled-back transaction leaves the existing fence retryable.
-		if ctx.Err() != nil && err == ctx.Err() {
-			return err
+		// Commit reports the rollback as ErrTxDone when the cancellation reaches the transaction first.
+		if ctx.Err() != nil && (err == ctx.Err() || err == sql.ErrTxDone) {
+			return ctx.Err()
 		}
 		recordCtx, recordCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer recordCancel()
@@ -731,7 +735,9 @@ func (m *MCPService) closeRegistrationSession(ctx context.Context, name string) 
 	}
 	if session := sm.sessions[name]; session != nil {
 		if session.Client != nil {
-			if err := session.Client.Close(); err != nil {
+			// An ExitError comes from Wait after the process exited and was reaped.
+			var exited *exec.ExitError
+			if err := session.Client.Close(); err != nil && !errors.As(err, &exited) {
 				return &registrationSessionCloseError{err: err}
 			}
 		}
@@ -761,6 +767,9 @@ func (m *MCPService) ShutdownRegistrations(ctx context.Context) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		}
+	}
+	// A retained failure must not hide a worker that is still running.
+	for _, w := range workers {
 		if w.cleanupErr != nil {
 			return w.cleanupErr
 		}
@@ -783,21 +792,35 @@ func (m *MCPService) reconcileRegistrations() error {
 			m.registration.startupCleanupPending[row.Name] = struct{}{}
 			continue
 		}
-		if row.State == "ready" && !row.Fenced {
-			var s model.McpServer
-			if err := m.db.First(&s, row.ServerID).Error; err != nil {
-				return err
-			}
-			definition, err := registrationDefinitionFromServer(&s)
-			if err != nil || definition != row.Definition {
-				return conflict("definition_mismatch")
-			}
+		// The transaction that retired a name also removed everything bound to it.
+		if row.State == "retired" || (row.State == "ready" && row.Fenced) {
 			continue
 		}
-		if row.State != "ready" {
-			if err := m.removeManagedRows(context.Background(), row); err != nil {
+		if row.State == "ready" {
+			var s model.McpServer
+			err := m.db.First(&s, row.ServerID).Error
+			if err == nil {
+				definition, err := registrationDefinitionFromServer(&s)
+				if err != nil || definition != row.Definition {
+					return fmt.Errorf("registration %s: %w", row.Name, conflict("definition_mismatch"))
+				}
+				continue
+			}
+			if !errors.Is(err, gorm.ErrRecordNotFound) {
 				return err
 			}
+			// A gateway without lifecycle support deleted the server; finish retiring its name.
+			log.Printf("[WARN] retiring registration %s: its server no longer exists", row.Name)
+		}
+		err := m.removeManagedRows(context.Background(), row)
+		var unbound *RegistrationConflict
+		if errors.As(err, &unbound) {
+			// Another server took the name. Neither adopt nor delete it, and isolate only this name.
+			log.Printf("[WARN] fencing registration %s: an unrelated server uses its name", row.Name)
+			err = m.db.Model(row).Update("fenced", true).Error
+		}
+		if err != nil {
+			return err
 		}
 	}
 	// A batch can be installed while committed, but listing and invocation remain closed until ready.
