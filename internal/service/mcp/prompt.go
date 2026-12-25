@@ -18,7 +18,7 @@ import (
 // ListPrompts returns all prompts registered in the registry.
 func (m *MCPService) ListPrompts() ([]model.Prompt, error) {
 	var prompts []model.Prompt
-	if err := m.db.Find(&prompts).Error; err != nil {
+	if err := m.visibleToolsQuery(m.db).Find(&prompts).Error; err != nil {
 		return nil, err
 	}
 	// prepend server name to prompt names to ensure we only return the unique names of prompts to user
@@ -44,7 +44,7 @@ func (m *MCPService) ListPromptsByServer(name string) ([]model.Prompt, error) {
 	}
 
 	var prompts []model.Prompt
-	if err := m.db.Where("server_id = ?", s.ID).Find(&prompts).Error; err != nil {
+	if err := m.visibleToolsQuery(m.db).Where("server_id = ?", s.ID).Find(&prompts).Error; err != nil {
 		return nil, fmt.Errorf("failed to get prompts for server %s from DB: %w", name, err)
 	}
 

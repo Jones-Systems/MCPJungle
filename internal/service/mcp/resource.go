@@ -95,7 +95,7 @@ func rewriteResourceContentsURI(contents []mcp.ResourceContents, resourceURI str
 // It sets each resource's name to its canonical display form by prepending its server name.
 func (m *MCPService) ListResources() ([]model.Resource, error) {
 	var resources []model.Resource
-	if err := m.db.Preload("Server").Find(&resources).Error; err != nil {
+	if err := m.visibleToolsQuery(m.db).Preload("Server").Find(&resources).Error; err != nil {
 		return nil, err
 	}
 
@@ -118,7 +118,7 @@ func (m *MCPService) ListResourcesByServer(name string) ([]model.Resource, error
 	}
 
 	var resources []model.Resource
-	if err := m.db.Where("server_id = ?", s.ID).Find(&resources).Error; err != nil {
+	if err := m.visibleToolsQuery(m.db).Where("server_id = ?", s.ID).Find(&resources).Error; err != nil {
 		return nil, fmt.Errorf("failed to get resources for server %s from DB: %w", name, err)
 	}
 

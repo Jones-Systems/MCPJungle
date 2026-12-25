@@ -1,15 +1,22 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	protocol "github.com/mark3labs/mcp-go/mcp"
+	"github.com/mark3labs/mcp-go/server"
 	"github.com/mcpjungle/mcpjungle/internal/model"
+	"github.com/mcpjungle/mcpjungle/pkg/apierrors"
 	"github.com/mcpjungle/mcpjungle/pkg/types"
 	"gorm.io/gorm"
 )
@@ -274,4 +281,118 @@ func TestManagedToolsOnlyCatalogTogglesRemainEmpty(t *testing.T) {
 		}
 	}
 	assertLegacyCatalogAbsent(t, m, db, s)
+}
+
+func TestLegacyRetiredCatalogIsNotListedAfterRestart(t *testing.T) {
+	m, db := registrationService(t)
+	s := legacyCatalogRows(t, db)
+	for _, writer := range legacyCatalogWriters {
+		if err := writer.set(m, s, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if outcome, err := m.ResolveRegistration(context.Background(), s.Name, registrationInputFor(t, s)); err != nil || outcome != "present" {
+		t.Fatalf("resolve=%s err=%v", outcome, err)
+	}
+	restarted := registrationServiceForDB(t, db)
+	t.Cleanup(restarted.Shutdown)
+	if legacyCatalogProxyCount(t, restarted, true) != 0 || legacyCatalogProxyCount(t, restarted, false) != 0 {
+		t.Fatal("restart published the prompts or resources of a retired name")
+	}
+	if prompts, err := restarted.ListPrompts(); err != nil || len(prompts) != 0 {
+		t.Fatalf("retired prompts listed: %v err=%v", prompts, err)
+	}
+	if resources, err := restarted.ListResources(); err != nil || len(resources) != 0 {
+		t.Fatalf("retired resources listed: %v err=%v", resources, err)
+	}
+	if err := restarted.DeregisterMcpServerContext(context.Background(), s.Name); err != nil {
+		t.Fatal(err)
+	}
+	assertLegacyCatalogAbsent(t, restarted, db, s)
+}
+
+// legacyHTTPBackend serves one tool and blocks its first tools/list until release is closed.
+func legacyHTTPBackend(t *testing.T) (url string, listing chan struct{}, release chan struct{}) {
+	t.Helper()
+	backend := server.NewMCPServer("backend", "1", server.WithToolCapabilities(false))
+	backend.AddTool(protocol.NewTool("echo"), nil)
+	handler := server.NewStreamableHTTPServer(backend)
+	listing, release = make(chan struct{}), make(chan struct{})
+	var blocked atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			return
+		}
+		if bytes.Contains(body, []byte(`"tools/list"`)) && blocked.CompareAndSwap(false, true) {
+			close(listing)
+			<-release
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL, listing, release
+}
+
+func TestLegacyInterruptedDiscoveryLeavesNameReusable(t *testing.T) {
+	for _, interruption := range []string{"request-cancelled", "gateway-shutdown"} {
+		t.Run(interruption, func(t *testing.T) {
+			m, db := registrationService(t)
+			url, listing, release := legacyHTTPBackend(t)
+			defer close(release)
+			s, err := model.NewStreamableHTTPServer("interrupted", "", url, "", nil, types.SessionModeStateless)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			result := make(chan error, 1)
+			go func() { result <- m.registerMcpServerWithoutOAuth(ctx, s) }()
+			select {
+			case <-listing:
+			case <-time.After(3 * time.Second):
+				t.Fatal("registration did not reach tool discovery")
+			}
+			if interruption == "gateway-shutdown" {
+				if err = m.ShutdownRegistrations(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				m = registrationServiceForDB(t, db)
+			} else {
+				cancel()
+			}
+			if err = <-result; err == nil {
+				t.Fatal("interrupted registration succeeded")
+			}
+			if _, err = m.GetMcpServer(s.Name); !errors.Is(err, apierrors.ErrNotFound) {
+				t.Fatalf("interrupted registration left a server without tools: err=%v", err)
+			}
+			retry, err := model.NewStreamableHTTPServer(s.Name, "", url, "", nil, types.SessionModeStateless)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = m.registerMcpServerWithoutOAuth(context.Background(), retry); err != nil {
+				t.Fatalf("name not reusable after interrupted registration: %v", err)
+			}
+			if tools, err := m.ListToolsByServer(s.Name); err != nil || len(tools) != 1 {
+				t.Fatalf("retry tools=%v err=%v", tools, err)
+			}
+		})
+	}
+}
+
+func TestLegacyInvalidInputDoesNotWaitForCreateSlot(t *testing.T) {
+	m, _ := registrationService(t)
+	<-m.registration.createSlot
+	defer func() { m.registration.createSlot <- struct{}{} }()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	s, err := model.NewStreamableHTTPServer("invalid-url", "", "not-a-url", "", nil, types.SessionModeStateless)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = m.registerMcpServerWithoutOAuth(ctx, s); !errors.Is(err, apierrors.ErrInvalidInput) {
+		t.Fatalf("invalid registration waited for an unrelated one: %v", err)
+	}
 }

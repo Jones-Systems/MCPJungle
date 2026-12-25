@@ -71,9 +71,6 @@ func (m *MCPService) registerMcpServer(ctx context.Context, s *model.McpServer, 
 		return err
 	}
 	defer func() { m.finishRegistration(s.Name, worker, false, resultErr) }()
-	if err = m.acquireCreateSlot(ctx, worker); err != nil {
-		return err
-	}
 	if err := validateServerName(s.Name); err != nil {
 		return err
 	}
@@ -101,6 +98,10 @@ func (m *MCPService) registerMcpServer(ctx context.Context, s *model.McpServer, 
 		}
 	}
 
+	// Invalid input is rejected above without waiting for another registration to finish.
+	if err = m.acquireCreateSlot(ctx, worker); err != nil {
+		return err
+	}
 	mcpClient, err := m.createRegistrationConnection(ctx, s, useStoredUpstreamAuth)
 	if err != nil {
 		var cleanup *ConnectionCleanupError
@@ -124,6 +125,9 @@ func (m *MCPService) registerMcpServer(ctx context.Context, s *model.McpServer, 
 	}
 
 	if err = m.registerServerTools(ctx, s, mcpClient); err != nil {
+		if discardErr := m.discardEmptyRegistration(s); discardErr != nil {
+			log.Printf("[ERROR] failed to remove MCP server %s after its registration failed: %v", s.Name, discardErr)
+		}
 		return fmt.Errorf("failed to register tools for MCP server %s: %w", s.Name, err)
 	}
 
@@ -140,6 +144,27 @@ func (m *MCPService) registerMcpServer(ctx context.Context, s *model.McpServer, 
 	}
 
 	return nil
+}
+
+// discardEmptyRegistration removes the server row of an attempt that failed before any tool was
+// registered. Discovery now ends with the request or its deadline, so such a row would otherwise
+// stay behind as an enabled server without tools and block every later registration of the name.
+// A concurrent DELETE or resolve has taken over the row and finishes with it.
+func (m *MCPService) discardEmptyRegistration(s *model.McpServer) error {
+	r := m.registration
+	if err := r.lock(context.Background()); err != nil {
+		return err
+	}
+	defer r.unlock()
+	if r.deleting[s.Name] {
+		return nil
+	}
+	if r.storage {
+		if row, err := m.lifecycle(context.Background(), s.Name); err != nil || row != nil {
+			return err
+		}
+	}
+	return m.db.Unscoped().Where("id = ? AND name = ?", s.ID, s.Name).Delete(&model.McpServer{}).Error
 }
 
 // DeregisterMcpServer deregisters an MCP server from the database.
