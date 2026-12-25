@@ -458,6 +458,13 @@ func runStartServer(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+	// Closing the last SQLite connection moves the write-ahead log into the database file, so a stopped
+	// gateway leaves one complete file. This runs after the drain and before the writer guard is released.
+	defer func() {
+		if err := db.Close(dbConn); err != nil {
+			log.Printf("[server] failed to close the database: %v", err)
+		}
+	}()
 	// Migrations should ideally be decoupled from both the server and the startup phase
 	// (should be run as a separate command).
 	// However, for the user's convenience, we run them as part of startup command for now.
@@ -631,6 +638,8 @@ func runStartServer(cmd *cobra.Command, args []string) error {
 	drainErr := mcpService.ShutdownRegistrations(drainCtx)
 	drainCancel()
 	if drainErr != nil {
+		// One server's failed cleanup must not leave the stateful children of the others running.
+		sessionManager.Shutdown()
 		return fmt.Errorf("registration drain failed; writer guard retained: %w", drainErr)
 	}
 	// Registration workers are drained before stateful sessions and the writer guard close.

@@ -59,7 +59,9 @@ func NewDBConnection(dsn string, sqliteDBPath string) (*gorm.DB, error) {
 	if dsn == "" {
 		dbPath := resolveSQLiteDBPath(sqliteDBPath)
 		log.Printf("[db] Using sqlite database at %s", dbPath)
-		dialector = sqlite.Open(fmt.Sprintf("%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)", dbPath))
+		// SQLite ignores busy_timeout when a deferred transaction turns from reading to writing, so take
+		// the write lock at BEGIN. Every transaction in this application writes.
+		dialector = sqlite.Open(fmt.Sprintf("%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)&_txlock=immediate", dbPath))
 	} else {
 		log.Printf("[db] Using postgres database")
 		dialector = postgres.Open(dsn)
@@ -73,4 +75,13 @@ func NewDBConnection(dsn string, sqliteDBPath string) (*gorm.DB, error) {
 		return nil, fmt.Errorf("failed to connect to database: %w", err)
 	}
 	return db, nil
+}
+
+// Close closes every pooled connection.
+func Close(conn *gorm.DB) error {
+	pool, err := conn.DB()
+	if err != nil {
+		return err
+	}
+	return pool.Close()
 }

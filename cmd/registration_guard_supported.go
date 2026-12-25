@@ -3,11 +3,13 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 )
 
 type registrationGuard struct{ file *os.File }
@@ -27,7 +29,10 @@ func acquireRegistrationGuard(dsn, path string) (*registrationGuard, error) {
 	}
 	if err = lockRegistrationGuard(int(file.Fd())); err != nil {
 		_ = file.Close()
-		return nil, fmt.Errorf("registration database already has a writer: %w", err)
+		if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EACCES) {
+			return nil, fmt.Errorf("registration database %s already has a writer; stop the other gateway first: %w", absolute, err)
+		}
+		return nil, fmt.Errorf("cannot lock registration database %s: %w", absolute, err)
 	}
 	return &registrationGuard{file: file}, nil
 }
