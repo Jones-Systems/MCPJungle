@@ -1,0 +1,16 @@
+    zz_probe4_a5_test.go:93: http-ok          n=60 fails=0 goroutines 3->3 fds 7->7 avg 280µs
+    zz_probe4_a5_test.go:93: http-silent      n=60 fails=60 goroutines 3->63 fds 7->67 avg 50.77ms
+== race: random cancel + owned wait
+    registration_owned_wait_test.go:175: owned transport Wait: exited=false signaled=true code=-1
+    registration_owned_wait_test.go:202: owned transport Wait: exited=true signaled=false code=0
+    registration_owned_wait_test.go:224: owned transport Wait: exited=false signaled=true code=-1
+    registration_owned_wait_test.go:246: owned transport Wait: exited=true signaled=false code=0
+    registration_owned_wait_test.go:262: owned transport Wait: exited=true signaled=false code=0
+    registration_owned_wait_test.go:296: owned transport Wait: exited=true signaled=false code=0
+    registration_owned_wait_test.go:316: owned transport Wait: exited=true signaled=false code=0
+    registration_owned_wait_test.go:316: owned transport Wait: exited=true signaled=false code=0
+    registration_owned_wait_test.go:326: owned transport Wait: exited=true signaled=false code=0
+    registration_owned_wait_test.go:326: owned transport Wait: exited=true signaled=false code=0
+    registration_owned_wait_test.go:345: owned transport Wait: exited=true signaled=false code=0
+    registration_owned_wait_test.go:388: owned transport Wait: exited=true signaled=false code=0
+== done3

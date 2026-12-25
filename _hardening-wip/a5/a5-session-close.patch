@@ -1,0 +1,57 @@
+diff --git a/internal/service/mcp/registration_lifecycle.go b/internal/service/mcp/registration_lifecycle.go
+index ae63d47..a3623db 100644
+--- a/internal/service/mcp/registration_lifecycle.go
++++ b/internal/service/mcp/registration_lifecycle.go
+@@ -731,7 +731,7 @@ func (m *MCPService) closeRegistrationSession(ctx context.Context, name string)
+ 	}
+ 	if session := sm.sessions[name]; session != nil {
+ 		if session.Client != nil {
+-			if err := session.Client.Close(); err != nil {
++			if err := (&registrationClientCloser{client: session.Client}).close(); err != nil {
+ 				return &registrationSessionCloseError{err: err}
+ 			}
+ 		}
+diff --git a/internal/service/mcp/registration_owned_wait_test.go b/internal/service/mcp/registration_owned_wait_test.go
+index 63aa9f7..6d24c1c 100644
+--- a/internal/service/mcp/registration_owned_wait_test.go
++++ b/internal/service/mcp/registration_owned_wait_test.go
+@@ -70,6 +70,9 @@ func TestTransportOwnedRegistrationStdioFixture(t *testing.T) {
+ 		data, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": request.ID, "result": result})
+ 		fmt.Println(string(data))
+ 	}
++	if os.Getenv("MCPJUNGLE_OWNED_FAIL_EXIT") == "1" {
++		os.Exit(1)
++	}
+ 	os.Exit(0)
+ }
+ 
+@@ -325,6 +328,29 @@ func TestTransportOwnedStatefulSessionSurvivesRequestAndRetires(t *testing.T) {
+ 	assertOwnedTransportWait(t, commands())
+ }
+ 
++func TestTransportOwnedStatefulFailingExitRetires(t *testing.T) {
++	root, commands := transportOwnedRegistrationHarness(t)
++	m, _ := registrationService(t)
++	s := transportOwnedRegistrationFixture(t, root, "owned-stateful-failing-exit", map[string]string{"MCPJUNGLE_OWNED_FAIL_EXIT": "1"})
++	s.SessionMode = types.SessionModeStateful
++	input := registrationInputFor(t, s)
++	if err := m.RegisterManagedMcpServer(context.Background(), input, s); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := m.sessionManager.GetOrCreateSession(context.Background(), s); err != nil {
++		t.Fatal(err)
++	}
++	// A reaped child is gone whatever its exit status; only an unproved Wait is a cleanup failure.
++	if err := m.DeregisterMcpServerContext(context.Background(), s.Name); err != nil {
++		delete(m.registration.workers, s.Name)
++		t.Fatalf("exited session child blocked retirement: %v", err)
++	}
++	assertOwnedTransportWait(t, commands())
++	if outcome, err := m.ResolveRegistration(context.Background(), s.Name, input); err != nil || outcome != "absent" {
++		t.Fatalf("resolve=%s err=%v", outcome, err)
++	}
++}
++
+ func TestTransportOwnedLongLivedInitializeCancellationReaps(t *testing.T) {
+ 	root, commands := transportOwnedRegistrationHarness(t)
+ 	s := transportOwnedRegistrationFixture(t, root, "owned-long-lived-init", map[string]string{"MCPJUNGLE_OWNED_NO_INIT": "1"})

@@ -1,0 +1,161 @@
+package api
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+)
+
+func TestZZFixture(t *testing.T) {
+	if os.Getenv("ZZ_FIXTURE") != "1" {
+		return
+	}
+	if d := os.Getenv("ZZ_SLOW_AFTER"); d != "" {
+		if _, err := os.Stat(d); err == nil {
+			time.Sleep(1800 * time.Millisecond)
+		}
+		_ = os.WriteFile(d, []byte("1"), 0600)
+	}
+	sc := bufio.NewScanner(os.Stdin)
+	for sc.Scan() {
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		if json.Unmarshal(sc.Bytes(), &req) != nil || len(req.ID) == 0 {
+			continue
+		}
+		var result any
+		switch req.Method {
+		case "initialize":
+			result = map[string]any{"protocolVersion": "2025-03-26", "serverInfo": map[string]string{"name": "fixture", "version": "1"}, "capabilities": map[string]any{"tools": map[string]any{}}}
+		case "tools/list":
+			result = map[string]any{"tools": []any{map[string]any{"name": "echo", "inputSchema": map[string]any{"type": "object"}}}}
+		default:
+			env := []string{}
+			for _, e := range os.Environ() {
+				if strings.Contains(e, "ZZ") || strings.HasPrefix(e, "=") {
+					env = append(env, e)
+				}
+			}
+			result = map[string]any{"content": []any{map[string]any{"type": "text", "text": strings.Join(env, "|")}}}
+		}
+		out, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
+		fmt.Println(string(out))
+	}
+	os.Exit(0)
+}
+
+func zzDef(name string, extra map[string]string) string {
+	exe, _ := os.Executable()
+	env := map[string]string{"ZZ_FIXTURE": "1"}
+	for k, v := range extra {
+		env[k] = v
+	}
+	d, _ := json.Marshal(map[string]any{"name": name, "transport": "stdio", "command": exe, "args": []string{"-test.run=^TestZZFixture$"}, "env": env})
+	return string(d)
+}
+
+func zzShow(t *testing.T, label string, w *httptest.ResponseRecorder) {
+	t.Logf("%-55s %d %.260s", label, w.Code, strings.TrimSpace(w.Body.String()))
+}
+
+func TestZZStatuses(t *testing.T) {
+	r := registrationAPIFixture(t, true)
+	req := func(l, m, p, b string) *httptest.ResponseRecorder {
+		w := registrationAPIRequest(r, m, p, b)
+		zzShow(t, l, w)
+		return w
+	}
+	const M = "/api/v0/servers?registration_contract=1"
+	req("managed create", "POST", M, zzDef("one", nil))
+	req("managed create again same", "POST", M, zzDef("one", nil))
+	req("managed create again different", "POST", M, zzDef("one", map[string]string{"A": "1"}))
+	req("legacy create on managed active", "POST", "/api/v0/servers", zzDef("one", nil))
+	req("resolve different", "POST", "/api/v0/servers/one/resolve", `{"registration":`+zzDef("one", map[string]string{"A": "1"})+`}`)
+	req("resolve other path name", "POST", "/api/v0/servers/two/resolve", `{"registration":`+zzDef("one", nil)+`}`)
+	req("list", "GET", "/api/v0/servers", "")
+	req("legacy force create on managed active", "POST", "/api/v0/servers?force=true", zzDef("one", nil))
+	req("list after force", "GET", "/api/v0/servers", "")
+	req("legacy create fenced", "POST", "/api/v0/servers", zzDef("one", nil))
+	req("managed create fenced", "POST", M, zzDef("one", nil))
+	req("delete tombstone", "DELETE", "/api/v0/servers/one", "")
+	req("delete unknown", "DELETE", "/api/v0/servers/nothere", "")
+	req("delete invalid", "DELETE", "/api/v0/servers/a__b", "")
+	req("legacy create", "POST", "/api/v0/servers", zzDef("legacy", nil))
+	req("legacy create dup", "POST", "/api/v0/servers", zzDef("legacy", nil))
+	req("managed create over legacy same", "POST", M, zzDef("legacy", nil))
+	req("resolve legacy", "POST", "/api/v0/servers/legacy/resolve", `{"registration":`+zzDef("legacy", nil)+`}`)
+	req("env NUL", "POST", M, zzDef("nul", map[string]string{"A": "x\x00y"}))
+	req("env NUL again", "POST", M, zzDef("nul", map[string]string{"A": "x\x00y"}))
+	req("env = key", "POST", M, zzDef("eq", map[string]string{"ZZA=B": "c", "": "ZZempty"}))
+	req("missing exe", "POST", M, `{"name":"miss","transport":"stdio","command":"/definitely/missing"}`)
+	req("oversize", "POST", M, `{"name":"big","transport":"stdio","command":"/x","description":"`+strings.Repeat("a", 1<<20)+`"}`)
+	req("empty body", "POST", M, ``)
+	req("contract=2", "POST", "/api/v0/servers?registration_contract=2", ``)
+	req("contract= empty", "POST", "/api/v0/servers?registration_contract", ``)
+	req("resolve invalid name", "POST", "/api/v0/servers/a__b/resolve", `{"registration":`+zzDef("a__b", nil)+`}`)
+}
+
+func TestZZCapabilityBusy(t *testing.T) {
+	r := registrationAPIFixture(t, true)
+	marker := t.TempDir() + "/started"
+	w := registrationAPIRequest(r, "POST", "/api/v0/servers", zzDef("slow", map[string]string{"ZZ_SLOW_AFTER": marker}))
+	if w.Code != 201 {
+		t.Fatal(w.Body)
+	}
+	zzCallAndProbe(t, r)
+}
+
+func zzCallAndProbe(t *testing.T, r *gin.Engine) {
+	srv := httptest.NewServer(r)
+	defer srv.Close()
+	post := func(sid, body string) (string, string) {
+		rq, _ := http.NewRequest("POST", srv.URL+"/mcp", strings.NewReader(body))
+		rq.Header.Set("Content-Type", "application/json")
+		rq.Header.Set("Accept", "application/json, text/event-stream")
+		if sid != "" {
+			rq.Header.Set("Mcp-Session-Id", sid)
+		}
+		resp, err := http.DefaultClient.Do(rq)
+		if err != nil {
+			t.Error(err)
+			return "", ""
+		}
+		defer resp.Body.Close()
+		var b bytes.Buffer
+		_, _ = b.ReadFrom(resp.Body)
+		return resp.Header.Get("Mcp-Session-Id"), b.String()
+	}
+	sid, _ := post("", `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"x","version":"1"}}}`)
+	get := func(p string) string {
+		s := time.Now()
+		resp, err := http.Get(srv.URL + p)
+		if err != nil {
+			return err.Error()
+		}
+		defer resp.Body.Close()
+		var b bytes.Buffer
+		_, _ = b.ReadFrom(resp.Body)
+		return fmt.Sprintf("%d %s (%v)", resp.StatusCode, b.String(), time.Since(s).Round(time.Millisecond))
+	}
+	t.Log("idle caps:", get("/api/v0/capabilities"))
+	done := make(chan string, 1)
+	go func() {
+		_, b := post(sid, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slow__echo","arguments":{}}}`)
+		done <- b
+	}()
+	time.Sleep(200 * time.Millisecond)
+	t.Log("during tool call caps:", get("/api/v0/capabilities"))
+	t.Logf("tool call: %.300s", <-done)
+	t.Log("after caps:", get("/api/v0/capabilities"))
+}

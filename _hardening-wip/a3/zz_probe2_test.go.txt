@@ -1,0 +1,102 @@
+package mcp
+
+import (
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"math/rand"
+	"strings"
+	"testing"
+
+	"github.com/mcpjungle/mcpjungle/internal/model"
+	"github.com/mcpjungle/mcpjungle/pkg/types"
+)
+
+func probeRoundTrip(t *testing.T, m *MCPService, i int, desc, cmd string, args []string, env map[string]string, mode string) string {
+	in := &types.RegisterServerInput{Name: fmt.Sprintf("n%d", i), Transport: "stdio", Command: cmd, Args: args, Env: env, Description: desc, SessionMode: mode}
+	body, err := json.Marshal(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input, canonical, err := DecodeRegistrationJSON(body, false)
+	if err != nil {
+		t.Fatalf("decode %q: %v", desc, err)
+	}
+	s, err := model.NewStdioServer(input.Name, input.Description, input.Command, input.Args, input.Env, types.SessionMode(input.SessionMode))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.db.Create(s).Error; err != nil {
+		t.Fatal(err)
+	}
+	var row model.McpServer
+	if err := m.db.First(&row, s.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	actual, err := registrationDefinitionFromServer(&row)
+	if err != nil || actual != canonical {
+		t.Errorf("MISMATCH i=%d desc=%q args=%q err=%v\n want=%.300s\n got=%.300s", i, desc, args, err, canonical, actual)
+	}
+	life := model.RegistrationLifecycle{Name: input.Name, Definition: canonical, State: "ready", ServerID: s.ID}
+	if err := m.db.Create(&life).Error; err != nil {
+		t.Fatal(err)
+	}
+	l, err := m.lifecycle(t.Context(), input.Name)
+	if err != nil || l.Definition != canonical {
+		t.Errorf("LIFECYCLE MISMATCH i=%d", i)
+	}
+	return canonical
+}
+
+func TestProbeRoundTrip(t *testing.T) {
+	m, _ := registrationService(t)
+	i := 0
+	h := sha256.New()
+	specials := []string{"", "\x00", "a\x00b", "\x00a", "1", "1e5", "0x10", " 1 ", "null", "true", "\u2028\u2029", "<>&'\"\\/", "\b\f\n\r\t\v\x7f", "\ufeff", "\ufffd", "é", "e\u0301", "𝒳", "\U0010ffff", "\ue000", "\ufffe", "=", "2020-01-01 00:00:00", "2020-01-01T00:00:00Z", strings.Repeat("x", 300000)}
+	for _, s := range specials {
+		h.Write([]byte(probeRoundTrip(t, m, i, s, "/"+s, []string{s, s}, map[string]string{s: s}, "")))
+		i++
+		h.Write([]byte(probeRoundTrip(t, m, i, s, "/x", nil, nil, "stateful")))
+		i++
+		h.Write([]byte(probeRoundTrip(t, m, i, s, "/x", []string{}, map[string]string{}, "stateless")))
+		i++
+	}
+	// all runes in chunks
+	var b strings.Builder
+	n := 0
+	for r := rune(0); r <= 0x10ffff; r++ {
+		if r >= 0xd800 && r <= 0xdfff {
+			continue
+		}
+		b.WriteRune(r)
+		n++
+		if n%20000 == 0 || r == 0x10ffff {
+			s := b.String()
+			b.Reset()
+			h.Write([]byte(probeRoundTrip(t, m, i, s, "/"+s, []string{s}, map[string]string{s: s}, "")))
+			i++
+		}
+	}
+	rnd := rand.New(rand.NewSource(1))
+	for k := 0; k < 300; k++ {
+		gen := func() string {
+			l := rnd.Intn(8)
+			o := []rune{}
+			for j := 0; j < l; j++ {
+				o = append(o, []rune{0, '"', '\\', '=', '<', 0x2028, 0x1f600, 'a', '\n', 0xfffd, 0x7f, 0x80}[rnd.Intn(12)])
+			}
+			return string(o)
+		}
+		env := map[string]string{}
+		for j := 0; j < rnd.Intn(5); j++ {
+			env[gen()] = gen()
+		}
+		args := []string{}
+		for j := 0; j < rnd.Intn(5); j++ {
+			args = append(args, gen())
+		}
+		h.Write([]byte(probeRoundTrip(t, m, i, gen(), "/"+gen(), args, env, "")))
+		i++
+	}
+	t.Logf("cases=%d canonical sha=%x", i, h.Sum(nil))
+}

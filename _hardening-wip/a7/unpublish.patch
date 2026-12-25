@@ -1,0 +1,76 @@
+--- a/internal/service/mcp/registration_lifecycle.go
++++ b/internal/service/mcp/registration_lifecycle.go
+@@ -5,6 +5,7 @@
+ 	"encoding/json"
+ 	"errors"
+ 	"fmt"
++	"log"
+ 	"runtime"
+ 	"time"
+ 
+@@ -215,6 +216,11 @@
+ 		if persistErr != nil {
+ 			w.cleanupErr = errors.Join(w.cleanupErr, persistErr)
+ 		}
++		if row, err := m.lifecycle(ctx, name); err == nil && row != nil {
++			if err = m.unpublishCatalog(ctx, name, row.ServerID); err != nil {
++				log.Printf("[ERROR] failed to unpublish fenced server %s: %v", name, err)
++			}
++		}
+ 		cancel()
+ 	}
+ 	if w.cleanupErr == nil {
+@@ -553,22 +559,41 @@
+ 		w.cancel()
+ 	}
+ 	// Group catalogs consume deletion callbacks, while global listing also has a readiness filter.
+-	if row.ServerID != 0 {
+-		var tools []model.Tool
+-		if err = m.db.WithContext(ctx).Where("server_id = ?", row.ServerID).Find(&tools).Error; err != nil {
+-			return nil, err
+-		}
+-		names := make([]string, len(tools))
+-		for i, tool := range tools {
+-			names[i] = mergeServerToolNames(name, tool.Name)
+-		}
+-		m.mcpProxyServer.DeleteTools(names...)
+-		m.deleteToolInstances(names...)
+-		m.notifyToolDeletion(names...)
++	if err = m.unpublishCatalog(ctx, name, row.ServerID); err != nil {
++		return nil, err
+ 	}
+ 	return w, nil
+ }
+ 
++// unpublishCatalog withdraws everything a fenced server published; its rows stay for cleanup.
++func (m *MCPService) unpublishCatalog(ctx context.Context, name string, serverID uint) error {
++	if serverID == 0 {
++		return nil
++	}
++	var tools []model.Tool
++	var prompts []model.Prompt
++	var resources []model.Resource
++	for _, rows := range []any{&tools, &prompts, &resources} {
++		if err := m.db.WithContext(ctx).Where("server_id = ?", serverID).Find(rows).Error; err != nil {
++			return err
++		}
++	}
++	names := make([]string, len(tools))
++	for i, tool := range tools {
++		names[i] = mergeServerToolNames(name, tool.Name)
++	}
++	m.mcpProxyServer.DeleteTools(names...)
++	m.deleteToolInstances(names...)
++	m.notifyToolDeletion(names...)
++	for _, prompt := range prompts {
++		m.mcpProxyServer.DeletePrompts(mergeServerPromptNames(name, prompt.Name))
++	}
++	for _, resource := range resources {
++		m.mcpProxyServer.DeleteResources(resource.URI)
++	}
++	return nil
++}
++
+ func (m *MCPService) DeregisterMcpServerContext(ctx context.Context, name string) error {
+ 	if err := validateServerName(name); err != nil {
+ 		return err

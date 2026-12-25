@@ -1,0 +1,14 @@
+== after: probes
+    zz_probe3_a5_test.go:164: resolve during discovery: 0/100 never reach a terminal receipt
+    zz_probe3_a5_test.go:235: requestLifetime=false close=2.001s err=<nil> surviving grandchildren pids=""
+    zz_probe3_a5_test.go:235: requestLifetime=true close=0s err=<nil> surviving grandchildren pids=""
+    zz_probe_a5_test.go:148: noinit: 0/150 cancelled registrations quarantined; map[]
+    zz_probe_a5_test.go:148: nolist: 0/150 cancelled registrations quarantined; map[]
+    zz_probe_a5_test.go:160: register err: initialization request to MCP server was interrupted: context deadline exceeded
+    zz_probe_a5_test.go:162: resolve: "absent" <nil>
+    zz_probe_a5_test.go:164: delete: <nil>
+PASS
+== after: ordinary package tests
+PASS
+== patched: full package
+PASS

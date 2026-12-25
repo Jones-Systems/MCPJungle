@@ -1,0 +1,111 @@
+package mcp
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mark3labs/mcp-go/client"
+	"github.com/mark3labs/mcp-go/client/transport"
+	protocol "github.com/mark3labs/mcp-go/mcp"
+)
+
+type zzTransport struct {
+	registrationFixtureTransport
+	page func(cursor string, n int) string
+	n    int
+}
+
+func (f *zzTransport) SendRequest(ctx context.Context, req transport.JSONRPCRequest) (*transport.JSONRPCResponse, error) {
+	if req.Method == "initialize" {
+		return f.registrationFixtureTransport.SendRequest(ctx, req)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	p, _ := json.Marshal(req.Params)
+	f.n++
+	return &transport.JSONRPCResponse{JSONRPC: "2.0", ID: req.ID, Result: json.RawMessage(f.page(string(p), f.n))}, nil
+}
+
+func zzClient(t *testing.T, page func(string, int) string) (*client.Client, *zzTransport) {
+	f := &zzTransport{page: page}
+	c := client.NewClient(f)
+	r := protocol.InitializeRequest{}
+	r.Params.ProtocolVersion = protocol.LATEST_PROTOCOL_VERSION
+	if _, err := c.Initialize(context.Background(), r); err != nil {
+		t.Fatal(err)
+	}
+	return c, f
+}
+
+func TestZZPages(t *testing.T) {
+	cases := map[string]string{
+		"missing tools":           `{}`,
+		"null tools":              `{"tools":null}`,
+		"null result":             `null`,
+		"empty result":            ``,
+		"null tool":               `{"tools":[null]}`,
+		"no schema":               `{"tools":[{"name":"a"}]}`,
+		"null schema":             `{"tools":[{"name":"a","inputSchema":null}]}`,
+		"array schema":            `{"tools":[{"name":"a","inputSchema":[]}]}`,
+		"empty schema":            `{"tools":[{"name":"a","inputSchema":{}}]}`,
+		"null properties":         `{"tools":[{"name":"a","inputSchema":{"type":"object","properties":null}}]}`,
+		"type list":               `{"tools":[{"name":"a","inputSchema":{"type":["object"]}}]}`,
+		"null output":             `{"tools":[{"name":"a","inputSchema":{"type":"object"},"outputSchema":null}]}`,
+		"empty output":            `{"tools":[{"name":"a","inputSchema":{"type":"object"},"outputSchema":{}}]}`,
+		"null annotations":        `{"tools":[{"name":"a","inputSchema":{"type":"object"},"annotations":null}]}`,
+		"null desc title icons":   `{"tools":[{"name":"a","inputSchema":{"type":"object"},"description":null,"title":null,"icons":null,"_meta":null,"execution":null}]}`,
+		"empty name":              `{"tools":[{"name":"","inputSchema":{"type":"object"}}]}`,
+		"null cursor":             `{"tools":[],"nextCursor":null}`,
+		"number cursor":           `{"tools":[],"nextCursor":3}`,
+		"title and unknown":       `{"tools":[{"name":"a","title":"T","inputSchema":{"type":"object"},"annotations":{"title":"AT","readOnlyHint":true},"x":1}]}`,
+		"oneOf schema":            `{"tools":[{"name":"a","inputSchema":{"type":"object","oneOf":[{"required":["x"]}],"$schema":"s","additionalProperties":false}}]}`,
+		"required null":           `{"tools":[{"name":"a","inputSchema":{"type":"object","required":null}}]}`,
+		"defs array/required str": `{"tools":[{"name":"a","inputSchema":{"type":"object","required":"x"}}]}`,
+		"newline name":            `{"tools":[{"name":"a\n__\u0000b","inputSchema":{"type":"object"}}]}`,
+		"meta progressToken":      `{"tools":[{"name":"a","inputSchema":{"type":"object"},"_meta":{"progressToken":1,"ui":{"x":1}}}]}`,
+		"bool subschema":          `{"tools":[{"name":"a","inputSchema":{"type":"object","properties":{"x":true}}}]}`,
+	}
+	for name, page := range cases {
+		c, _ := zzClient(t, func(string, int) string { return page })
+		tools, err := discoverManagedTools(context.Background(), c)
+		if err != nil {
+			t.Logf("%-26s discover err: %v", name, err)
+			continue
+		}
+		for _, tool := range tools {
+			rec, err := managedToolModel(tool)
+			if err != nil {
+				t.Logf("%-26s model err: %v", name, err)
+				continue
+			}
+			v, err := convertToolModelToMcpObject(&rec)
+			out, merr := json.Marshal(v)
+			t.Logf("%-26s ok def=%s err=%v merr=%v", name, out, err, merr)
+		}
+		if len(tools) == 0 {
+			t.Logf("%-26s ok, zero tools", name)
+		}
+	}
+}
+
+func TestZZEndlessPages(t *testing.T) {
+	desc := strings.Repeat("d", 200)
+	c, f := zzClient(t, func(_ string, n int) string {
+		return fmt.Sprintf(`{"tools":[{"name":"echo","description":%q,"inputSchema":{"type":"object","properties":{"a":{"type":"string"}}}}],"nextCursor":"c%d"}`, desc, n)
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	start := time.Now()
+	_, err := discoverManagedTools(ctx, c)
+	runtime.ReadMemStats(&after)
+	t.Logf("pages=%d in %v err=%v heapSys +%dMB", f.n, time.Since(start), err, (after.HeapSys-before.HeapSys)>>20)
+}

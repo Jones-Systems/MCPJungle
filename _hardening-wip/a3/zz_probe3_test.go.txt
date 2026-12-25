@@ -1,0 +1,114 @@
+package mcp
+
+import (
+	"encoding/json"
+	"math/rand"
+	"reflect"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mcpjungle/mcpjungle/pkg/types"
+)
+
+// independent oracle for lone surrogates within a JSON string literal body
+var esc = regexp.MustCompile(`\\u[dD][89abAB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}|\\.`)
+
+func loneSurrogate(body string) bool {
+	for _, m := range esc.FindAllString(body, -1) {
+		if len(m) == 6 && (m[2] == 'd' || m[2] == 'D') && strings.ContainsRune("89abcdefABCDEF", rune(m[3])) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestProbeFuzzUnicode(t *testing.T) {
+	frags := []string{`\\`, `\"`, `\/`, `\u`, `d800`, `dc00`, `\ud800`, `\udc00`, `\uD83D`, `\uDE00`, `\uDBFF\uDFFF`, `\u0000`, `\u+123`, `\u00_1`, `a`, `u`, `é`, "\xff", `"`, `\n`, `\x`, "\x01", `\u004e`}
+	rnd := rand.New(rand.NewSource(7))
+	end := time.Now().Add(15 * time.Second)
+	n, acc, bad := 0, 0, 0
+	for time.Now().Before(end) {
+		n++
+		var b strings.Builder
+		for j := rnd.Intn(7); j >= 0; j-- {
+			b.WriteString(frags[rnd.Intn(len(frags))])
+		}
+		body := `{"name":"x","transport":"stdio","command":"/a","description":"` + b.String() + `"}`
+		in, _, err := DecodeRegistrationJSON([]byte(body), false)
+		var ref types.RegisterServerInput
+		refErr := json.Unmarshal([]byte(body), &ref)
+		want := refErr == nil && !strings.Contains(b.String(), "\xff") && !loneSurrogate(b.String())
+		if want && !strings.HasPrefix(body, "") {
+			t.Fatal()
+		}
+		if (err == nil) != want {
+			// embedded quote may produce additional keys -> only flag when ref parse gave plain field
+			t.Errorf("body=%q got err=%v refErr=%v", body, err, refErr)
+			bad++
+			if bad > 10 {
+				return
+			}
+			continue
+		}
+		if err == nil {
+			acc++
+			if in.Description != ref.Description {
+				t.Errorf("desc differ %q", body)
+			}
+		}
+	}
+	t.Logf("n=%d accepted=%d", n, acc)
+}
+
+func TestProbeFuzzStructure(t *testing.T) {
+	toks := []string{`{`, `}`, `[`, `]`, `,`, `:`, ` `, `"a"`, `"name":"x"`, `"transport":"stdio"`, `"command":"/a"`, `"args"`, `"env"`, `null`, `1`, `true`, `"args":["b"]`, `"env":{"k":"v"}`, `{"a":"b"}`, `["a","b"]`, `"description":"d"`, `"Name":"y"`, "\n", `""`, `-`, `0`}
+	base := []string{`{`, `"name":"x"`, `,`, `"transport":"stdio"`, `,`, `"command":"/a"`, `,`, `"args":["b"]`, `,`, `"env":{"k":"v"}`, `}`}
+	rnd := rand.New(rand.NewSource(9))
+	end := time.Now().Add(15 * time.Second)
+	n, acc := 0, 0
+	for time.Now().Before(end) {
+		n++
+		parts := append([]string{}, base...)
+		for m := rnd.Intn(4); m >= 0; m-- {
+			p := rnd.Intn(len(parts))
+			switch rnd.Intn(3) {
+			case 0:
+				parts[p] = toks[rnd.Intn(len(toks))]
+			case 1:
+				parts = append(parts[:p], append([]string{toks[rnd.Intn(len(toks))]}, parts[p:]...)...)
+			case 2:
+				if len(parts) > 1 {
+					parts = append(parts[:p], parts[p+1:]...)
+				}
+			}
+		}
+		body := strings.Join(parts, "")
+		in, _, err := DecodeRegistrationJSON([]byte(body), false)
+		if err != nil {
+			continue
+		}
+		acc++
+		var ref types.RegisterServerInput
+		d := json.NewDecoder(strings.NewReader(body))
+		d.DisallowUnknownFields()
+		if refErr := d.Decode(&ref); refErr != nil || !json.Valid([]byte(body)) {
+			t.Errorf("accepted invalid JSON %q: %v", body, refErr)
+			continue
+		}
+		if ref.Args == nil {
+			ref.Args = []string{}
+		}
+		if ref.Env == nil {
+			ref.Env = map[string]string{}
+		}
+		if ref.SessionMode == "" {
+			ref.SessionMode = "stateless"
+		}
+		if !reflect.DeepEqual(*in, ref) {
+			t.Errorf("differs %q\n%+v\n%+v", body, *in, ref)
+		}
+	}
+	t.Logf("n=%d accepted=%d", n, acc)
+}
