@@ -13,6 +13,14 @@ import (
 )
 
 func managedToolModel(tool protocol.Tool) (model.Tool, error) {
+	definition, err := json.Marshal(tool)
+	if err != nil {
+		return model.Tool{}, err
+	}
+	return discoveredToolModel(tool, definition)
+}
+
+func discoveredToolModel(tool protocol.Tool, definition []byte) (model.Tool, error) {
 	if tool.Name == "" {
 		return model.Tool{}, fmt.Errorf("empty tool name")
 	}
@@ -29,10 +37,6 @@ func managedToolModel(tool protocol.Tool) (model.Tool, error) {
 		return model.Tool{}, err
 	}
 	annotations, err := json.Marshal(tool.Annotations)
-	if err != nil {
-		return model.Tool{}, err
-	}
-	definition, err := json.Marshal(tool)
 	if err != nil {
 		return model.Tool{}, err
 	}
@@ -86,6 +90,10 @@ func decodeManagedToolDefinition(data []byte) (protocol.Tool, error) {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(data, &fields); err != nil {
 		return protocol.Tool{}, err
+	}
+	// The current SDK represents tool titles in annotations. Preserve a wire title there when needed.
+	if title, ok := fields["title"]; ok && tool.Annotations.Title == "" {
+		_ = json.Unmarshal(title, &tool.Annotations.Title)
 	}
 	schema, ok := fields["inputSchema"]
 	if !ok {

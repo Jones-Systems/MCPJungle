@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/mark3labs/mcp-go/client"
+	"github.com/mark3labs/mcp-go/client/transport"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mcpjungle/mcpjungle/internal/model"
 	"github.com/mcpjungle/mcpjungle/internal/telemetry"
@@ -347,50 +348,95 @@ func (m *MCPService) setToolsEnabled(entity string, enabled bool) ([]string, err
 	return changedToolNames, nil
 }
 
-// registerServerTools fetches all tools from an MCP server and registers them in the DB.
+func listRegistrationToolDefinitions(ctx context.Context, c *client.Client) ([]json.RawMessage, error) {
+	var definitions []json.RawMessage
+	request := mcp.ListToolsRequest{}
+	seen := map[mcp.Cursor]bool{}
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		// Use the wire definitions to preserve JSON Schema keywords the SDK's typed schemas omit.
+		response, err := c.GetTransport().SendRequest(ctx, transport.JSONRPCRequest{
+			JSONRPC: "2.0", ID: mcp.NewRequestId(fmt.Sprintf("registration-list-%d", len(seen))),
+			Method: "tools/list", Params: request.Params,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if response == nil {
+			return nil, fmt.Errorf("nil tools list")
+		}
+		if response.Error != nil {
+			return nil, fmt.Errorf("tools/list failed: code %d", response.Error.Code)
+		}
+		var page struct {
+			Tools      []json.RawMessage `json:"tools"`
+			NextCursor mcp.Cursor        `json:"nextCursor"`
+		}
+		if err = json.Unmarshal(response.Result, &page); err != nil {
+			return nil, err
+		}
+		if page.Tools == nil {
+			return nil, fmt.Errorf("tools list missing")
+		}
+		definitions = append(definitions, page.Tools...)
+		if page.NextCursor == "" {
+			return definitions, nil
+		}
+		if seen[page.NextCursor] {
+			return nil, fmt.Errorf("repeated tools cursor")
+		}
+		seen[page.NextCursor] = true
+		request.Params.Cursor = page.NextCursor
+	}
+}
+
+// registerServerTools discovers the complete catalog before committing the server and publishing its tools.
 func (m *MCPService) registerServerTools(ctx context.Context, s *model.McpServer, c *client.Client) error {
-	// fetch all tools from the server so they can be added to the DB
-	resp, err := c.ListTools(ctx, mcp.ListToolsRequest{})
+	definitions, err := listRegistrationToolDefinitions(ctx, c)
 	if err != nil {
-		return fmt.Errorf("failed to fetch tools from MCP server %s: %w", s.Name, err)
+		return err
+	}
+	models := make([]model.Tool, 0, len(definitions))
+	published := make([]mcp.Tool, 0, len(definitions))
+	for _, definition := range definitions {
+		tool, err := decodeManagedToolDefinition(definition)
+		if err != nil {
+			return err
+		}
+		record, err := discoveredToolModel(tool, definition)
+		if err != nil {
+			return err
+		}
+		models = append(models, record)
+		tool.Name = mergeServerToolNames(s.Name, tool.Name)
+		published = append(published, tool)
 	}
 	return m.withRegistrationPublication(ctx, s.Name, func() error {
-		for _, tool := range resp.Tools {
-			canonicalToolName := mergeServerToolNames(s.Name, tool.GetName())
-
-			// Legacy registration keeps input schema serialization best-effort.
-			jsonSchema, _ := json.Marshal(tool.InputSchema)
-
-			// extracting annotations is also on best-effort basis
-			annotationsJSON, _ := json.Marshal(tool.Annotations)
-
-			t := &model.Tool{
-				ServerID:    s.ID,
-				Name:        tool.GetName(),
-				Description: tool.Description,
-				InputSchema: jsonSchema,
-				Annotations: annotationsJSON,
+		stored := *s
+		if err := m.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			if err := tx.Create(&stored).Error; err != nil {
+				return err
 			}
-			if err := m.db.Create(t).Error; err != nil {
-				// If registration of a tool fails, we should not fail the entire server registration.
-				// Instead, continue with the next tool.
-				log.Printf("[ERROR] failed to register tool %s in DB: %v", canonicalToolName, err)
-				continue
+			for i := range models {
+				models[i].ServerID = stored.ID
+				if err := tx.Create(&models[i]).Error; err != nil {
+					return err
+				}
 			}
-
-			// Set tool name to include the server name prefix to make it recognizable by MCPJungle
-			// then add the tool to the appropriate MCP proxy server
-			tool.Name = canonicalToolName
-
-			if s.Transport == types.TransportSSE {
-				m.sseMcpProxyServer.AddTool(tool, m.MCPProxyToolCallHandler)
-			} else {
-				m.mcpProxyServer.AddTool(tool, m.MCPProxyToolCallHandler)
-			}
-
-			// also add the tool to the in-memory tool instance tracker
+			return nil
+		}); err != nil {
+			return err
+		}
+		*s = stored
+		proxy := m.mcpProxyServer
+		if s.Transport == types.TransportSSE {
+			proxy = m.sseMcpProxyServer
+		}
+		for _, tool := range published {
+			proxy.AddTool(tool, m.MCPProxyToolCallHandler)
 			m.addToolInstance(tool)
-			// notify any registered callbacks about the tool addition
 			m.notifyToolAddition(tool.Name)
 		}
 		return nil

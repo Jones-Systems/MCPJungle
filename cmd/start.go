@@ -458,6 +458,18 @@ func runStartServer(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+	sqlDB, err := dbConn.DB()
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if releaseGuard {
+			_ = sqlDB.Close()
+		}
+	}()
+	if err := verifyRegistrationDatabase(guard, dbConn); err != nil {
+		return err
+	}
 	// Migrations should ideally be decoupled from both the server and the startup phase
 	// (should be run as a separate command).
 	// However, for the user's convenience, we run them as part of startup command for now.
@@ -465,10 +477,8 @@ func runStartServer(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to run migrations: %v", err)
 	}
 
-	if guard != nil {
-		if err := guard.verify(sqlitePath); err != nil {
-			return err
-		}
+	if err := verifyRegistrationDatabase(guard, dbConn); err != nil {
+		return err
 	}
 	bindPort := getBindPort()
 	bindAddr := net.JoinHostPort(getBindHost(cmd), bindPort)

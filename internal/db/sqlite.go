@@ -1,0 +1,123 @@
+package db
+
+import (
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"gorm.io/gorm"
+)
+
+type sqliteSource struct {
+	filename string
+	options  url.Values
+	uri      bool
+}
+
+func parseSQLiteSource(configuredPath string) (sqliteSource, error) {
+	path, uri := strings.CutPrefix(resolveSQLiteDBPath(configuredPath), "file:")
+	if uri {
+		path, _, _ = strings.Cut(path, "#")
+	}
+	// The Go driver also accepts a query suffix on plain filenames.
+	filename, query, _ := strings.Cut(path, "?")
+	if uri {
+		if authorityPath, ok := strings.CutPrefix(filename, "//"); ok {
+			authority, _, hasPath := strings.Cut(authorityPath, "/")
+			if (authority != "" && authority != "localhost") || !hasPath {
+				return sqliteSource{}, fmt.Errorf("invalid SQLite file URI authority or path")
+			}
+			filename = authorityPath[len(authority):]
+		}
+		var err error
+		filename, err = url.PathUnescape(filename)
+		if err != nil {
+			return sqliteSource{}, fmt.Errorf("invalid SQLite file URI path: %w", err)
+		}
+		if drivePath, ok := strings.CutPrefix(filename, "/"); ok && filepath.VolumeName(drivePath) != "" {
+			filename = drivePath
+		}
+	}
+	if filename == "" || strings.ContainsRune(filename, 0) {
+		return sqliteSource{}, fmt.Errorf("SQLite filename is empty or contains a NUL byte")
+	}
+	if strings.ContainsRune(query, 0) || strings.Contains(query, "%00") {
+		return sqliteSource{}, fmt.Errorf("SQLite connection options contain a NUL byte")
+	}
+	options, err := url.ParseQuery(query)
+	if err != nil {
+		return sqliteSource{}, fmt.Errorf("invalid SQLite connection options: %w", err)
+	}
+	if len(options["mode"]) > 1 {
+		return sqliteSource{}, fmt.Errorf("SQLite connection has multiple mode options")
+	}
+	if options.Has("mode") {
+		switch options.Get("mode") {
+		case "ro", "rw", "rwc", "memory":
+		default:
+			return sqliteSource{}, fmt.Errorf("invalid SQLite connection mode")
+		}
+	}
+	source := sqliteSource{filename: filename, options: options, uri: uri || options.Has("mode")}
+	if !source.inMemory() && !filepath.IsAbs(filename) {
+		if os.PathSeparator == '\\' {
+			source.filename, err = filepath.Abs(filename)
+		} else {
+			// Preserve path components so '..' is resolved after any preceding symlink.
+			var cwd string
+			cwd, err = os.Getwd()
+			source.filename = cwd + "/" + filename
+		}
+	}
+	return source, err
+}
+
+func (s sqliteSource) inMemory() bool {
+	return s.filename == ":memory:" || s.options.Get("mode") == "memory"
+}
+
+func (s sqliteSource) dsn() string {
+	filename := s.filename
+	if s.uri {
+		path := filepath.ToSlash(filename)
+		if filepath.VolumeName(filename) != "" && !strings.HasPrefix(path, "/") {
+			path = "/" + path
+		}
+		u := url.URL{Path: path}
+		prefix := "file:"
+		if strings.HasPrefix(path, "/") {
+			prefix = "file://"
+		}
+		filename = prefix + u.EscapedPath()
+	}
+	for _, pragma := range []string{"busy_timeout(5000)", "journal_mode(WAL)", "synchronous(FULL)"} {
+		s.options.Add("_pragma", pragma)
+	}
+	return filename + "?" + s.options.Encode()
+}
+
+// SQLiteDatabaseFile returns the path the writer guard must lock, or an empty path for memory databases.
+func SQLiteDatabaseFile(configuredPath string) (path string, create bool, err error) {
+	source, err := parseSQLiteSource(configuredPath)
+	if err != nil || source.inMemory() {
+		return "", false, err
+	}
+	mode := source.options.Get("mode")
+	return source.filename, mode == "" || mode == "rwc", nil
+}
+
+// SQLiteMainFile reports the main filename from the open connection. SQLite leaves it empty for memory databases.
+func SQLiteMainFile(conn *gorm.DB) (string, error) {
+	var databases []struct{ Name, File string }
+	if err := conn.Raw("PRAGMA database_list").Scan(&databases).Error; err != nil {
+		return "", err
+	}
+	for _, database := range databases {
+		if database.Name == "main" {
+			return database.File, nil
+		}
+	}
+	return "", fmt.Errorf("SQLite connection has no main database")
+}

@@ -1,9 +1,33 @@
 package db
 
 import (
+	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 )
+
+func TestRegistrationStorageMemoryModeHasNoDiskFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "memory.db")
+	for _, source := range []string{":memory:", "file::memory:?cache=shared", path + "?mode=memory", "file:" + path + "?mode=m%65mory"} {
+		conn, err := NewDBConnection("", source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sql, err := conn.DB()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sql.Close()
+		filename, err := SQLiteMainFile(conn)
+		if err != nil || filename != "" {
+			t.Fatalf("%q opened a disk database: %q, %v", source, filename, err)
+		}
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("memory mode created a database file: %v", err)
+	}
+}
 
 func TestRegistrationStorageDurablePragmas(t *testing.T) {
 	conn, err := NewDBConnection("", filepath.Join(t.TempDir(), "gateway.db"))

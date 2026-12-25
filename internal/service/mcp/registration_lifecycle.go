@@ -2,16 +2,15 @@ package mcp
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"runtime"
 	"time"
 
 	"github.com/mark3labs/mcp-go/client"
-	"github.com/mark3labs/mcp-go/client/transport"
 	protocol "github.com/mark3labs/mcp-go/mcp"
 	proxy "github.com/mark3labs/mcp-go/server"
+	"github.com/mcpjungle/mcpjungle/internal/db"
 	"github.com/mcpjungle/mcpjungle/internal/model"
 	"github.com/mcpjungle/mcpjungle/pkg/apierrors"
 	"github.com/mcpjungle/mcpjungle/pkg/types"
@@ -20,6 +19,7 @@ import (
 
 const RegistrationDeadline = 45 * time.Second
 const RegistrationResolveDeadline = 50 * time.Second
+const registrationSessionClosed = "session_closed"
 
 // RegistrationConflict is stable management API conflict metadata, without definition contents.
 type RegistrationConflict struct{ Code string }
@@ -37,37 +37,30 @@ type registrationWorker struct {
 }
 
 type registrationCoordinator struct {
-	gate                  chan struct{}
-	createSlot            chan struct{}
-	workers               map[string]*registrationWorker
-	deleting              map[string]bool
-	enabled               bool
-	storage               bool
-	stopping              bool
-	startupCleanupPending map[string]struct{}
+	gate       chan struct{}
+	createSlot chan struct{}
+	workers    map[string]*registrationWorker
+	deleting   map[string]bool
+	enabled    bool
+	storage    bool
+	stopping   bool
+
+	// Sessions proved closed in this process whose database update has yet to commit.
+	closedForDelete map[string]bool
 }
 
 func newRegistrationCoordinator(c *ServiceConfig) *registrationCoordinator {
-	r := &registrationCoordinator{gate: make(chan struct{}, 1), createSlot: make(chan struct{}, 1), workers: map[string]*registrationWorker{}, deleting: map[string]bool{}, startupCleanupPending: map[string]struct{}{}}
+	r := &registrationCoordinator{
+		gate: make(chan struct{}, 1), createSlot: make(chan struct{}, 1),
+		workers: map[string]*registrationWorker{}, deleting: map[string]bool{}, closedForDelete: map[string]bool{},
+	}
 	r.gate <- struct{}{}
 	r.createSlot <- struct{}{}
 	r.storage = c.DB.Migrator().HasTable(&model.RegistrationLifecycle{})
 	r.enabled = r.storage && registrationPlatformSupported(runtime.GOOS) && c.DB.Dialector.Name() == "sqlite" && c.RegistrationSingleWriter
 	if r.enabled {
-		var databases []struct {
-			Name string
-			File string
-		}
-		if err := c.DB.Raw("PRAGMA database_list").Scan(&databases).Error; err != nil {
-			r.enabled = false
-		}
-		durable := false
-		for _, database := range databases {
-			if database.Name == "main" && database.File != "" {
-				durable = true
-			}
-		}
-		r.enabled = r.enabled && durable
+		filename, err := db.SQLiteMainFile(c.DB)
+		r.enabled = err == nil && filename != ""
 	}
 	return r
 }
@@ -87,6 +80,13 @@ func (r *registrationCoordinator) lock(ctx context.Context) error {
 	}
 }
 func (r *registrationCoordinator) unlock() { r.gate <- struct{}{} }
+
+func (r *registrationCoordinator) requireWriter() error {
+	if !r.enabled {
+		return fmt.Errorf("registration contract requires a guarded on-disk SQLite database: %w", apierrors.ErrInvalidInput)
+	}
+	return nil
+}
 
 func (m *MCPService) RegistrationContractAvailable() bool {
 	r := m.registration
@@ -134,9 +134,11 @@ func (m *MCPService) beginRegistration(ctx context.Context, name, definition str
 		cancel()
 		return nil, nil, conflict("registration_inflight")
 	}
-	if managed && !r.enabled {
-		cancel()
-		return nil, nil, fmt.Errorf("registration contract unavailable: %w", apierrors.ErrInvalidInput)
+	if managed {
+		if err := r.requireWriter(); err != nil {
+			cancel()
+			return nil, nil, err
+		}
 	}
 	if r.storage {
 		row, err := m.lifecycle(ctx, name)
@@ -146,7 +148,7 @@ func (m *MCPService) beginRegistration(ctx context.Context, name, definition str
 		}
 		if row != nil {
 			cancel()
-			if managed && row.Definition != definition {
+			if managed && !registrationDefinitionsEqual(row.Definition, definition) {
 				return nil, nil, conflict("definition_mismatch")
 			}
 			if row.Fenced {
@@ -157,7 +159,7 @@ func (m *MCPService) beginRegistration(ctx context.Context, name, definition str
 	}
 	if worker := r.workers[name]; worker != nil {
 		cancel()
-		if managed && worker.definition != definition {
+		if managed && !registrationDefinitionsEqual(worker.definition, definition) {
 			return nil, nil, conflict("definition_mismatch")
 		}
 		return nil, nil, conflict("registration_inflight")
@@ -172,7 +174,7 @@ func (m *MCPService) beginRegistration(ctx context.Context, name, definition str
 			cancel()
 			return nil, nil, conflict("definition_mismatch")
 		}
-		row := model.RegistrationLifecycle{Name: name, Definition: definition, State: "reserved"}
+		row := model.RegistrationLifecycle{Name: name, Definition: registrationDefinitionFingerprint(definition), State: "reserved"}
 		if err := m.db.WithContext(ctx).Create(&row).Error; err != nil {
 			cancel()
 			return nil, nil, err
@@ -189,15 +191,15 @@ func (m *MCPService) finishRegistration(name string, w *registrationWorker, mana
 	// Worker ownership ends only after client closure and durable failure handling.
 	<-r.gate
 	defer r.unlock()
-	if (managed && registrationErr != nil) || w.cleanupErr != nil {
+	if r.enabled && ((managed && registrationErr != nil) || w.cleanupErr != nil) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		var persistErr error
-		if !managed && w.cleanupErr != nil && r.storage {
+		if !managed {
 			row, err := m.lifecycle(ctx, name)
 			if err != nil {
 				persistErr = err
 			} else if row == nil {
-				row = &model.RegistrationLifecycle{Name: name, Definition: w.definition, State: "reserved", Fenced: true, CleanupPending: true}
+				row = &model.RegistrationLifecycle{Name: name, Definition: registrationDefinitionFingerprint(w.definition), State: "reserved", Fenced: true, CleanupPending: true}
 				var server model.McpServer
 				if err = m.db.WithContext(ctx).Where("name = ?", name).First(&server).Error; err == nil {
 					row.ServerID = server.ID
@@ -209,7 +211,7 @@ func (m *MCPService) finishRegistration(name string, w *registrationWorker, mana
 				}
 			}
 		}
-		if persistErr == nil && r.storage {
+		if persistErr == nil {
 			persistErr = m.db.WithContext(ctx).Model(&model.RegistrationLifecycle{}).Where("name = ?", name).Updates(map[string]any{"fenced": true, "cleanup_pending": w.cleanupErr != nil}).Error
 		}
 		if persistErr != nil {
@@ -375,50 +377,19 @@ func discoverManagedTools(ctx context.Context, c *client.Client) ([]protocol.Too
 			return nil, err
 		}
 	}
-	result := []protocol.Tool{}
-	cursor := ""
-	seen := map[string]bool{}
-	for {
-		req := protocol.ListToolsRequest{}
-		req.Params.Cursor = protocol.Cursor(cursor)
-		// Preserve arbitrary JSON schemas through the SDK transport instead of its narrowed schema decoder.
-		response, err := c.GetTransport().SendRequest(ctx, transport.JSONRPCRequest{JSONRPC: "2.0", ID: protocol.NewRequestId(fmt.Sprintf("registration-list-%d", len(seen))), Method: "tools/list", Params: req.Params})
+	definitions, err := listRegistrationToolDefinitions(ctx, c)
+	if err != nil {
+		return nil, err
+	}
+	tools := make([]protocol.Tool, 0, len(definitions))
+	for _, definition := range definitions {
+		tool, err := decodeManagedToolDefinition(definition)
 		if err != nil {
 			return nil, err
 		}
-		if response == nil {
-			return nil, fmt.Errorf("nil tools list")
-		}
-		if response.Error != nil {
-			return nil, fmt.Errorf("tools/list failed: code %d", response.Error.Code)
-		}
-		var page struct {
-			Tools      []json.RawMessage `json:"tools"`
-			NextCursor protocol.Cursor   `json:"nextCursor"`
-		}
-		if err = json.Unmarshal(response.Result, &page); err != nil {
-			return nil, err
-		}
-		if page.Tools == nil {
-			return nil, fmt.Errorf("tools list missing")
-		}
-		for _, data := range page.Tools {
-			tool, err := decodeManagedToolDefinition(data)
-			if err != nil {
-				return nil, err
-			}
-			result = append(result, tool)
-		}
-		next := string(page.NextCursor)
-		if next == "" {
-			return result, nil
-		}
-		if seen[next] {
-			return nil, fmt.Errorf("repeated tools cursor")
-		}
-		seen[next] = true
-		cursor = next
+		tools = append(tools, tool)
 	}
+	return tools, nil
 }
 
 func (m *MCPService) ResolveRegistration(ctx context.Context, name string, input *types.RegisterServerInput) (string, error) {
@@ -429,8 +400,8 @@ func (m *MCPService) ResolveRegistration(ctx context.Context, name string, input
 	if err != nil {
 		return "", err
 	}
-	if !m.registration.enabled {
-		return "", fmt.Errorf("registration contract unavailable: %w", apierrors.ErrInvalidInput)
+	if err := m.registration.requireWriter(); err != nil {
+		return "", err
 	}
 	ctx, cancel := context.WithTimeout(ctx, RegistrationResolveDeadline)
 	defer cancel()
@@ -457,14 +428,10 @@ func (m *MCPService) ResolveRegistration(ctx context.Context, name string, input
 	if err != nil {
 		return "", err
 	}
-	if row == nil || !row.Fenced || row.CleanupPending {
-		return "", fmt.Errorf("registration cleanup pending")
+	if row == nil || !row.Fenced {
+		return "", conflict("cleanup_pending")
 	}
-	if err = m.closeRegistrationSession(ctx, name); err != nil {
-		var closeErr *registrationSessionCloseError
-		if errors.As(err, &closeErr) {
-			m.recordClientCleanupFailure(name, err)
-		}
+	if err = m.closeFencedRegistrationSession(ctx, row, false); err != nil {
 		return "", err
 	}
 	var s model.McpServer
@@ -479,7 +446,7 @@ func (m *MCPService) ResolveRegistration(ctx context.Context, name string, input
 		return "", conflict("definition_mismatch")
 	}
 	actual, err := registrationDefinitionFromServer(&s)
-	if err != nil || actual != definition {
+	if err != nil || !registrationDefinitionsEqual(actual, definition) {
 		return "", conflict("definition_mismatch")
 	}
 	return "present", ctx.Err()
@@ -495,6 +462,9 @@ func registrationDefinitionFromServer(s *model.McpServer) (string, error) {
 
 func (m *MCPService) fenceRegistration(ctx context.Context, name, definition string) (*registrationWorker, error) {
 	r := m.registration
+	if err := r.requireWriter(); err != nil {
+		return nil, err
+	}
 	if err := r.lock(ctx); err != nil {
 		return nil, err
 	}
@@ -503,12 +473,17 @@ func (m *MCPService) fenceRegistration(ctx context.Context, name, definition str
 	if err != nil {
 		return nil, err
 	}
-	if row != nil && definition != "" && row.Definition != definition {
+	if row != nil && definition != "" && !registrationDefinitionsEqual(row.Definition, definition) {
 		return nil, conflict("definition_mismatch")
 	}
-	// A new process has no evidence that a previous generation's cleanup completed.
-	if _, pending := r.startupCleanupPending[name]; pending {
-		return nil, conflict("cleanup_pending")
+	w := r.workers[name]
+	if row != nil && row.CleanupPending && !registrationDBCleanupOnly(row) {
+		if _, closed := r.closedForDelete[name]; !closed {
+			if w != nil {
+				return w, nil
+			}
+			return nil, conflict("cleanup_pending")
+		}
 	}
 	if row != nil && row.ServerID != 0 && definition != "" {
 		var current model.McpServer
@@ -517,13 +492,12 @@ func (m *MCPService) fenceRegistration(ctx context.Context, name, definition str
 		}
 		if err == nil {
 			actual, definitionErr := registrationDefinitionFromServer(&current)
-			if current.Name != name || definitionErr != nil || actual != definition {
+			if current.Name != name || definitionErr != nil || !registrationDefinitionsEqual(actual, definition) {
 				return nil, conflict("definition_mismatch")
 			}
 		}
 	}
-	w := r.workers[name]
-	if w != nil && definition != "" && w.definition != "" && w.definition != definition {
+	if w != nil && definition != "" && w.definition != "" && !registrationDefinitionsEqual(w.definition, definition) {
 		return nil, conflict("definition_mismatch")
 	}
 	if row == nil {
@@ -532,7 +506,7 @@ func (m *MCPService) fenceRegistration(ctx context.Context, name, definition str
 		err = m.db.WithContext(ctx).Where("name = ?", name).First(&s).Error
 		if err == nil {
 			actual, defErr := registrationDefinitionFromServer(&s)
-			if definition != "" && (defErr != nil || actual != definition) {
+			if definition != "" && (defErr != nil || !registrationDefinitionsEqual(actual, definition)) {
 				return nil, conflict("definition_mismatch")
 			}
 			row.ServerID = s.ID
@@ -543,11 +517,14 @@ func (m *MCPService) fenceRegistration(ctx context.Context, name, definition str
 		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, err
 		}
+		row.Definition = registrationDefinitionFingerprint(row.Definition)
 		if err = m.db.WithContext(ctx).Create(row).Error; err != nil {
 			return nil, err
 		}
-	} else if err = m.db.WithContext(ctx).Model(row).Update("fenced", true).Error; err != nil {
-		return nil, err
+	} else if fingerprint := registrationDefinitionFingerprint(row.Definition); !row.Fenced || fingerprint != row.Definition {
+		if err = m.db.WithContext(ctx).Model(row).Updates(map[string]any{"fenced": true, "definition": fingerprint}).Error; err != nil {
+			return nil, err
+		}
 	}
 	if w != nil {
 		w.cancel()
@@ -611,33 +588,101 @@ func (m *MCPService) DeregisterMcpServerContext(ctx context.Context, name string
 	if err != nil {
 		return err
 	}
-	if row.CleanupPending && row.State != "cleanup_failed" {
-		return fmt.Errorf("registration cleanup pending")
-	}
-	if err = m.closeRegistrationSession(ctx, name); err != nil {
-		var closeErr *registrationSessionCloseError
-		if errors.As(err, &closeErr) {
-			m.recordClientCleanupFailure(name, err)
-		}
+	return m.deleteFencedRegistration(ctx, row)
+}
+
+func registrationDBCleanupOnly(row *model.RegistrationLifecycle) bool {
+	// Older versions recorded cleanup_failed after the session closed and row removal failed.
+	return row.Fenced && (row.State == registrationSessionClosed || row.State == "cleanup_failed")
+}
+
+func registrationRetired(row *model.RegistrationLifecycle) bool {
+	return row.State == "retired" && row.Fenced && !row.CleanupPending && row.ServerID == 0
+}
+
+func (m *MCPService) deleteFencedRegistration(ctx context.Context, row *model.RegistrationLifecycle) error {
+	if err := m.registration.requireWriter(); err != nil {
 		return err
 	}
-	if err = m.removeManagedRows(ctx, row); err != nil {
-		// A canceled read or rolled-back transaction leaves the existing fence retryable.
-		if ctx.Err() != nil && err == ctx.Err() {
+	if row == nil || !row.Fenced {
+		return conflict("cleanup_pending")
+	}
+	wasPending := row.CleanupPending && registrationDBCleanupOnly(row)
+	if err := m.closeFencedRegistrationSession(ctx, row, true); err != nil {
+		return err
+	}
+	err := m.removeManagedRows(ctx, row)
+	if err == nil || registrationRetired(row) {
+		return err
+	}
+	updates := map[string]any{"state": "cleanup_failed"}
+	if err == ctx.Err() {
+		if wasPending {
 			return err
 		}
-		recordCtx, recordCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer recordCancel()
-		persistErr := m.db.WithContext(recordCtx).Model(&model.RegistrationLifecycle{}).Where("name = ?", name).Updates(map[string]any{"state": "cleanup_failed", "cleanup_pending": true}).Error
-		if persistErr != nil {
-			m.retainCleanupFailure(name, errors.Join(err, persistErr))
-		}
-		return err
+		// A canceled attempt leaves the close proof available to Resolve or DELETE.
+		updates = map[string]any{"cleanup_pending": false}
 	}
+	recordCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if persistErr := m.db.WithContext(recordCtx).Model(row).Updates(updates).Error; persistErr != nil {
+		return errors.Join(err, persistErr)
+	}
+	return err
+}
+
+// The registration gate is held for the close and both durable transitions.
+func (m *MCPService) closeFencedRegistrationSession(ctx context.Context, row *model.RegistrationLifecycle, deleting bool) error {
+	if registrationRetired(row) {
+		return nil
+	}
+	if registrationDBCleanupOnly(row) {
+		if deleting && !row.CleanupPending {
+			return m.db.WithContext(ctx).Model(row).Update("cleanup_pending", true).Error
+		}
+		if !deleting && row.CleanupPending {
+			return conflict("cleanup_pending")
+		}
+		return nil
+	}
+	r := m.registration
+	closedForDelete, closed := r.closedForDelete[row.Name]
+	if row.CleanupPending && (!closed || (!deleting && closedForDelete)) {
+		return conflict("cleanup_pending")
+	}
+	if !closed {
+		// A restart during the close must preserve the fence until there is durable proof.
+		if err := m.db.WithContext(ctx).Model(row).Update("cleanup_pending", true).Error; err != nil {
+			return err
+		}
+		if err := m.closeRegistrationSession(ctx, row.Name); err != nil {
+			var closeErr *registrationSessionCloseError
+			if errors.As(err, &closeErr) {
+				m.retainCleanupFailure(row.Name, err)
+			}
+			return err
+		}
+		r.closedForDelete[row.Name] = deleting
+	}
+	// Record closure before attempting row removal, so a rolled-back delete can be retried after restart.
+	updates := map[string]any{"cleanup_pending": deleting}
+	if deleting {
+		updates["state"] = registrationSessionClosed
+		r.closedForDelete[row.Name] = true
+	}
+	recordCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := m.db.WithContext(recordCtx).Model(row).Updates(updates).Error; err != nil {
+		return fmt.Errorf("record registration session closure: %w", err)
+	}
+	delete(r.closedForDelete, row.Name)
 	return nil
 }
 
 func (m *MCPService) removeManagedRows(ctx context.Context, row *model.RegistrationLifecycle) error {
+	if err := m.registration.requireWriter(); err != nil {
+		return err
+	}
 	var tools []model.Tool
 	var prompts []model.Prompt
 	var resources []model.Resource
@@ -684,7 +729,10 @@ func (m *MCPService) removeManagedRows(ctx context.Context, row *model.Registrat
 				return err
 			}
 		}
-		return tx.Model(&model.RegistrationLifecycle{}).Where("name = ?", row.Name).Updates(map[string]any{"server_id": 0, "state": "retired", "fenced": true, "cleanup_pending": false}).Error
+		return tx.Model(&model.RegistrationLifecycle{}).Where("name = ?", row.Name).Updates(map[string]any{
+			"server_id": 0, "state": "retired", "fenced": true, "cleanup_pending": false,
+			"definition": registrationDefinitionFingerprint(row.Definition),
+		}).Error
 	}); err != nil {
 		return err
 	}
@@ -772,36 +820,41 @@ func (m *MCPService) reconcileRegistrations() error {
 	if !m.registration.storage {
 		return nil
 	}
+	// Install readiness filtering even when lifecycle storage can only be read.
+	proxy.WithToolFilter(m.registrationToolFilter)(m.mcpProxyServer)
+	if !m.registration.enabled {
+		return nil
+	}
 	var rows []model.RegistrationLifecycle
 	if err := m.db.Find(&rows).Error; err != nil {
 		return err
 	}
 	for i := range rows {
 		row := &rows[i]
-		if row.CleanupPending {
-			// Preserve the row and its unknown cleanup; quarantine only this name.
-			m.registration.startupCleanupPending[row.Name] = struct{}{}
+		if row.CleanupPending || registrationRetired(row) || registrationDBCleanupOnly(row) || (row.State == "ready" && row.Fenced) {
+			// Pending cleanup is classified by the persisted close state when DELETE is retried.
+			if fingerprint := registrationDefinitionFingerprint(row.Definition); row.Fenced && fingerprint != row.Definition {
+				if err := m.db.Model(row).Update("definition", fingerprint).Error; err != nil {
+					return err
+				}
+			}
 			continue
 		}
-		if row.State == "ready" && !row.Fenced {
+		if row.State == "ready" {
 			var s model.McpServer
 			if err := m.db.First(&s, row.ServerID).Error; err != nil {
 				return err
 			}
 			definition, err := registrationDefinitionFromServer(&s)
-			if err != nil || definition != row.Definition {
+			if err != nil || s.Name != row.Name || !registrationDefinitionsEqual(row.Definition, definition) {
 				return conflict("definition_mismatch")
 			}
 			continue
 		}
-		if row.State != "ready" {
-			if err := m.removeManagedRows(context.Background(), row); err != nil {
-				return err
-			}
+		if err := m.removeManagedRows(context.Background(), row); err != nil {
+			return err
 		}
 	}
-	// A batch can be installed while committed, but listing and invocation remain closed until ready.
-	proxy.WithToolFilter(m.registrationToolFilter)(m.mcpProxyServer)
 	return nil
 }
 
@@ -859,13 +912,6 @@ func (m *MCPService) retainCleanupFailure(name string, err error) {
 	close(w.done)
 	m.registration.workers[name] = w
 }
-func (m *MCPService) recordClientCleanupFailure(name string, err error) {
-	m.retainCleanupFailure(name, err)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = m.db.WithContext(ctx).Model(&model.RegistrationLifecycle{}).Where("name = ?", name).Update("cleanup_pending", true).Error
-}
-
 func (m *MCPService) deregisterLegacyCoordinated(ctx context.Context, name string) error {
 	ctx, cancel := context.WithTimeout(ctx, RegistrationResolveDeadline)
 	defer cancel()
@@ -904,14 +950,12 @@ func (m *MCPService) deregisterLegacyCoordinated(ctx context.Context, name strin
 			return err
 		}
 		if row != nil {
-			if err = m.db.WithContext(ctx).Model(row).Update("fenced", true).Error; err != nil {
-				return err
-			}
-			if row.CleanupPending {
-				return fmt.Errorf("registration cleanup pending")
-			}
-			return m.removeManagedRows(ctx, row)
+			return m.deleteFencedRegistration(ctx, row)
 		}
 	}
-	return m.deregisterLegacyMcpServer(name)
+	err := m.deregisterLegacyMcpServer(name)
+	if worker != nil && errors.Is(err, apierrors.ErrNotFound) {
+		return nil
+	}
+	return err
 }

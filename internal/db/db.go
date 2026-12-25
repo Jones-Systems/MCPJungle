@@ -47,7 +47,7 @@ func resolveSQLiteDBPath(configuredPath string) string {
 	return getSQLiteDBPath()
 }
 
-// ResolveSQLiteDBPath binds startup's lifetime guard to the same file used by the database.
+// ResolveSQLiteDBPath selects the configured SQLite path or the default filename.
 func ResolveSQLiteDBPath(configuredPath string) string { return resolveSQLiteDBPath(configuredPath) }
 
 // NewDBConnection creates a new database connection based on the provided DSN.
@@ -57,9 +57,12 @@ func ResolveSQLiteDBPath(configuredPath string) string { return resolveSQLiteDBP
 func NewDBConnection(dsn string, sqliteDBPath string) (*gorm.DB, error) {
 	var dialector gorm.Dialector
 	if dsn == "" {
-		dbPath := resolveSQLiteDBPath(sqliteDBPath)
-		log.Printf("[db] Using sqlite database at %s", dbPath)
-		dialector = sqlite.Open(fmt.Sprintf("%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)", dbPath))
+		source, err := parseSQLiteSource(sqliteDBPath)
+		if err != nil {
+			return nil, err
+		}
+		log.Printf("[db] Using sqlite database at %s", source.filename)
+		dialector = sqlite.Open(source.dsn())
 	} else {
 		log.Printf("[db] Using postgres database")
 		dialector = postgres.Open(dsn)
