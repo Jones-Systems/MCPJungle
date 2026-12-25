@@ -15,6 +15,10 @@ mcpjungle start [flags]
 
 The server listens on `127.0.0.1:8080` for local-only access by default and exposes the MCP proxy at `/mcp`. On first run in development mode, it automatically initializes itself — no additional setup is needed.
 
+<Warning>
+  The loopback default applies to builds of this fork. Homebrew and the upstream Releases page provide upstream builds, which listen on all interfaces by default. For local-only access, start those with `--host 127.0.0.1`.
+</Warning>
+
 ### Flags
 
 <ParamField body="--port" type="string">

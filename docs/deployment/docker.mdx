@@ -9,8 +9,8 @@ Teams deploying mcpjungle to a remote server can also use Docker Compose with th
 
 The repository ships 2 docker compose files:
 
-- [docker-compose.yaml](https://github.com/mcpjungle/MCPJungle/blob/main/docker-compose.yaml) - optimized for local for individual users
-- [docker-compose.prod.yaml](https://github.com/mcpjungle/MCPJungle/blob/main/docker-compose.prod.yaml) - optimized for a shared deployment running in enterprise mode
+- [docker-compose.yaml](https://github.com/Jones-Systems/MCPJungle/blob/main/docker-compose.yaml) - optimized for local for individual users
+- [docker-compose.prod.yaml](https://github.com/Jones-Systems/MCPJungle/blob/main/docker-compose.prod.yaml) - optimized for a shared deployment running in enterprise mode
 
 ## Development mode
 
@@ -19,7 +19,7 @@ The repository ships 2 docker compose files:
 <Steps>
   <Step title="Download the compose file">
     ```bash
-    curl -O https://raw.githubusercontent.com/mcpjungle/MCPJungle/refs/heads/main/docker-compose.yaml
+    curl -O https://raw.githubusercontent.com/Jones-Systems/MCPJungle/7633011c1bc372ca21ee85acbd71fc9d9507d688/docker-compose.yaml
     ```
   </Step>
   <Step title="Start the server">
@@ -65,13 +65,15 @@ Running Mcpjungle as a standalone container without an external database is only
 <Steps>
   <Step title="Download the compose file">
     ```bash
-    curl -O https://raw.githubusercontent.com/mcpjungle/MCPJungle/refs/heads/main/docker-compose.prod.yaml
+    curl -O https://raw.githubusercontent.com/Jones-Systems/MCPJungle/7633011c1bc372ca21ee85acbd71fc9d9507d688/docker-compose.prod.yaml
     ```
   </Step>
   <Step title="Start the server">
     ```bash
     docker compose -f docker-compose.prod.yaml up -d
     ```
+
+    The gateway is published on `127.0.0.1` only. To reach it from other machines, set `MCPJUNGLE_HOST_BIND` to the host IP address to publish on, or to `0.0.0.0` for all IPv4 interfaces.
   </Step>
   <Step title="Initialize the server">
     After the first boot, run `init-server` from your client machine to create the admin user and store its access token:

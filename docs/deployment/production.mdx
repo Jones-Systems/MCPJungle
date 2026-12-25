@@ -33,6 +33,8 @@ You can enable enterprise mode in three ways:
     ```bash
     docker compose -f docker-compose.prod.yaml up -d
     ```
+
+    This publishes the gateway on `127.0.0.1` only. To reach it from other machines, set `MCPJUNGLE_HOST_BIND` to the host IP address to publish on, or to `0.0.0.0` for all IPv4 interfaces.
   </Tab>
 </Tabs>
 

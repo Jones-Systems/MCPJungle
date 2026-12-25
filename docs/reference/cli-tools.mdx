@@ -123,6 +123,10 @@ mcpjungle deregister context7
   Deregistering a server removes its tools, prompts, and resources immediately. Any connected MCP client relying on them will start failing.
 </Warning>
 
+<Note>
+  A name registered with `registration_contract=1`, or passed to the `resolve` endpoint, is retired permanently. After removal, registering it again fails with `name_fenced`, including with `--force`. Use a new name.
+</Note>
+
 ## `list`
 
 Lists the entities currently registered in mcpjungle.

@@ -54,6 +54,8 @@ Start with a local setup. Scale to a shared team gateway when you need it.
  Mcpjungle documentation has a new home: [https://docs.mcpjungle.com](https://docs.mcpjungle.com).
  
  Please prefer the docs site over this README for the latest guides, reference, and operational details.
+
+ The docs site describes upstream. Where this fork differs, such as its loopback-only defaults, follow this repository.
  
  Your AI Clients can also access the docs using its MCP server `https://docs.mcpjungle.com/mcp`!
 
@@ -263,7 +265,18 @@ You can also run the server directly on your host machine using the binary:
 mcpjungle start
 ```
 
-This starts the main registry server and MCP gateway at `127.0.0.1:8080`, accessible only from the local host by default.
+Built from this fork, this starts the main registry server and MCP gateway at `127.0.0.1:8080`, accessible only from the local host by default.
+
+> [!WARNING]
+> Homebrew and the Releases page provide upstream builds, which listen on all interfaces by default. For local-only access, start those with `mcpjungle start --host 127.0.0.1`.
+
+This fork publishes no binaries or images. To run it on your host, build it from this checkout:
+
+```bash
+bash ./scripts/build-dashboard.sh
+go build -o mcpjungle .
+./mcpjungle start
+```
 
 For deliberate remote or container access, set `--host 0.0.0.0` (IPv4) or `--host ::` (IPv6), or set `MCPJUNGLE_BIND_HOST`. Development mode has no authentication; use appropriate authentication and a trusted network before exposing the server.
 
