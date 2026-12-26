@@ -45,6 +45,34 @@ func TestRegistrationWritesRequireWriter(t *testing.T) {
 	require.Nil(t, pending)
 }
 
+type registrationPostgresFixtureDialect struct{ gorm.Dialector }
+
+func (registrationPostgresFixtureDialect) Name() string { return "postgres" }
+
+func TestLegacyPostgresCleanupFailurePersistsAcrossRestart(t *testing.T) {
+	_, conn := registrationService(t)
+	// Exercise the PostgreSQL lifecycle policy with isolated disk storage and no shared test server.
+	db := conn.Session(&gorm.Session{NewDB: true})
+	db.Dialector = registrationPostgresFixtureDialect{db.Dialector}
+	config := &ServiceConfig{DB: db}
+	m := &MCPService{db: db, registration: newRegistrationCoordinator(config)}
+	require.False(t, m.RegistrationContractAvailable())
+	ctx := context.Background()
+	const name = "legacy-postgres-cleanup"
+	_, worker, err := m.beginRegistration(ctx, name, "fixture", false)
+	require.NoError(t, err)
+	worker.cleanupErr = errors.New("fixture close failure")
+	m.finishRegistration(name, worker, false, worker.cleanupErr)
+
+	restarted := &MCPService{db: db, registration: newRegistrationCoordinator(config)}
+	row, err := restarted.lifecycle(ctx, name)
+	require.NoError(t, err)
+	require.NotNil(t, row)
+	require.True(t, row.Fenced && row.CleanupPending)
+	_, _, err = restarted.beginRegistration(ctx, name, "fixture", false)
+	assertRegistrationConflict(t, err, "name_fenced")
+}
+
 func TestRegistrationDBCleanupRetriesAfterRestart(t *testing.T) {
 	for _, rejectFailureRecord := range []bool{false, true} {
 		t.Run(fmt.Sprintf("reject_failure_record_%t", rejectFailureRecord), func(t *testing.T) {

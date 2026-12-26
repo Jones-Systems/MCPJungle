@@ -348,17 +348,23 @@ func (m *MCPService) setToolsEnabled(entity string, enabled bool) ([]string, err
 	return changedToolNames, nil
 }
 
-func listRegistrationToolDefinitions(ctx context.Context, c *client.Client) ([]json.RawMessage, error) {
-	var definitions []json.RawMessage
+type registrationToolDefinition struct {
+	tool mcp.Tool
+	wire json.RawMessage
+}
+
+func listRegistrationToolDefinitions(ctx context.Context, c *client.Client) ([]registrationToolDefinition, error) {
+	var definitions []registrationToolDefinition
 	request := mcp.ListToolsRequest{}
-	seen := map[mcp.Cursor]bool{}
+	seenCursors := map[mcp.Cursor]bool{}
+	seenTools := map[string]bool{}
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		// Use the wire definitions to preserve JSON Schema keywords the SDK's typed schemas omit.
 		response, err := c.GetTransport().SendRequest(ctx, transport.JSONRPCRequest{
-			JSONRPC: "2.0", ID: mcp.NewRequestId(fmt.Sprintf("registration-list-%d", len(seen))),
+			JSONRPC: "2.0", ID: mcp.NewRequestId(fmt.Sprintf("registration-list-%d", len(seenCursors))),
 			Method: "tools/list", Params: request.Params,
 		})
 		if err != nil {
@@ -380,14 +386,24 @@ func listRegistrationToolDefinitions(ctx context.Context, c *client.Client) ([]j
 		if page.Tools == nil {
 			return nil, fmt.Errorf("tools list missing")
 		}
-		definitions = append(definitions, page.Tools...)
+		for _, wire := range page.Tools {
+			tool, err := decodeManagedToolDefinition(wire)
+			if err != nil {
+				return nil, err
+			}
+			if seenTools[tool.Name] {
+				return nil, fmt.Errorf("duplicate tool name")
+			}
+			seenTools[tool.Name] = true
+			definitions = append(definitions, registrationToolDefinition{tool: tool, wire: wire})
+		}
 		if page.NextCursor == "" {
 			return definitions, nil
 		}
-		if seen[page.NextCursor] {
+		if seenCursors[page.NextCursor] {
 			return nil, fmt.Errorf("repeated tools cursor")
 		}
-		seen[page.NextCursor] = true
+		seenCursors[page.NextCursor] = true
 		request.Params.Cursor = page.NextCursor
 	}
 }
@@ -401,11 +417,8 @@ func (m *MCPService) registerServerTools(ctx context.Context, s *model.McpServer
 	models := make([]model.Tool, 0, len(definitions))
 	published := make([]mcp.Tool, 0, len(definitions))
 	for _, definition := range definitions {
-		tool, err := decodeManagedToolDefinition(definition)
-		if err != nil {
-			return err
-		}
-		record, err := discoveredToolModel(tool, definition)
+		tool := definition.tool
+		record, err := discoveredToolModel(tool, definition.wire)
 		if err != nil {
 			return err
 		}

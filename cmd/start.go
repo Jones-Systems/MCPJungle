@@ -454,7 +454,7 @@ func runStartServer(cmd *cobra.Command, args []string) error {
 			_ = guard.close()
 		}
 	}()
-	dbConn, err := db.NewDBConnection(dsn, sqlitePath)
+	dbConn, err := openRegistrationDatabase(dsn, sqlitePath, guard)
 	if err != nil {
 		return err
 	}
@@ -509,13 +509,13 @@ func runStartServer(cmd *cobra.Command, args []string) error {
 	})
 
 	mcpServiceConfig := &mcp.ServiceConfig{
-		DB:                       dbConn,
-		RegistrationSingleWriter: guard != nil,
-		McpProxyServer:           mcpProxyServer,
-		SseMcpProxyServer:        sseMcpProxyServer,
-		Metrics:                  mcpMetrics,
-		McpServerInitReqTimeout:  timeout,
-		SessionManager:           sessionManager,
+		DB:                         dbConn,
+		RegistrationWriterVerifier: registrationDatabaseVerifier(guard, dbConn),
+		McpProxyServer:             mcpProxyServer,
+		SseMcpProxyServer:          sseMcpProxyServer,
+		Metrics:                    mcpMetrics,
+		McpServerInitReqTimeout:    timeout,
+		SessionManager:             sessionManager,
 	}
 	mcpService, err := mcp.NewMCPService(mcpServiceConfig)
 	if err != nil {

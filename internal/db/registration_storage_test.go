@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -26,6 +27,38 @@ func TestRegistrationStorageMemoryModeHasNoDiskFile(t *testing.T) {
 	}
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("memory mode created a database file: %v", err)
+	}
+}
+
+func TestRegistrationStorageRelativePathWithURICharacters(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows directory names cannot contain question marks")
+	}
+	dir := filepath.Join(t.TempDir(), "db?query#fragment%20")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	conn, err := NewDBConnection("", "gateway.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sql, err := conn.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sql.Close()
+	filename, err := SQLiteMainFile(conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := os.Stat(filepath.Join(dir, "gateway.db"))
+	if err != nil {
+		t.Fatalf("expected gateway.db in %q, SQLite opened %q: %v", dir, filename, err)
+	}
+	got, err := os.Stat(filename)
+	if err != nil || !os.SameFile(want, got) {
+		t.Fatalf("SQLite opened %q: %v", filename, err)
 	}
 }
 

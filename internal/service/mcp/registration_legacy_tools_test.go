@@ -15,9 +15,11 @@ import (
 const legacyRichTool = `{"name":"rich","title":"Rich tool","description":"example",
 	"inputSchema":{"type":"object","oneOf":[{"required":["text"]}]},
 	"outputSchema":{"type":"object","patternProperties":{"^result":{"type":"string"}}},
-	"annotations":{"readOnlyHint":true},"execution":{"taskSupport":"optional"},"_meta":{"fixture":"metadata"}}`
+	"annotations":{"title":"Annotation title","readOnlyHint":true},"execution":{"taskSupport":"optional"},"_meta":{"fixture":"metadata"}}`
 
-func legacyToolServer(t *testing.T, rejectSecondPage bool) *model.McpServer {
+const legacySecondTool = `{"name":"second","inputSchema":{"type":"object"}}`
+
+func legacyToolServer(t *testing.T, secondTool string) *model.McpServer {
 	t.Helper()
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var request struct {
@@ -39,10 +41,10 @@ func legacyToolServer(t *testing.T, rejectSecondPage bool) *model.McpServer {
 			response["result"] = json.RawMessage(`{"protocolVersion":"2025-03-26","serverInfo":{"name":"fixture","version":"1"},"capabilities":{"tools":{}}}`)
 		case request.Method == "tools/list" && request.Params.Cursor == "":
 			response["result"] = json.RawMessage(`{"tools":[` + legacyRichTool + `],"nextCursor":"next"}`)
-		case request.Method == "tools/list" && rejectSecondPage:
+		case request.Method == "tools/list" && secondTool == "":
 			response["error"] = json.RawMessage(`{"code":-32603,"message":"fixture discovery failure"}`)
 		case request.Method == "tools/list":
-			response["result"] = json.RawMessage(`{"tools":[{"name":"second","inputSchema":{"type":"object"}}]}`)
+			response["result"] = json.RawMessage(`{"tools":[` + secondTool + `]}`)
 		default:
 			t.Errorf("unexpected upstream request %q", request.Method)
 			response["error"] = json.RawMessage(`{"code":-32601,"message":"unexpected method"}`)
@@ -59,12 +61,14 @@ func legacyToolServer(t *testing.T, rejectSecondPage bool) *model.McpServer {
 func TestLegacyRegistrationPublishesServerAndToolsAtomically(t *testing.T) {
 	for _, discoveryFails := range []bool{true, false} {
 		name := "tool insert rolls back the server and first tool"
+		secondTool := legacySecondTool
 		if discoveryFails {
 			name = "second page error leaves no server"
+			secondTool = ""
 		}
 		t.Run(name, func(t *testing.T) {
 			m, db := registrationService(t)
-			s := legacyToolServer(t, discoveryFails)
+			s := legacyToolServer(t, secondTool)
 			if !discoveryFails {
 				require.NoError(t, db.Exec(`CREATE TRIGGER reject_second_tool BEFORE INSERT ON tools
 					WHEN NEW.name = 'second' BEGIN SELECT RAISE(ABORT, 'fixture tool insert failure'); END`).Error)
@@ -81,9 +85,22 @@ func TestLegacyRegistrationPublishesServerAndToolsAtomically(t *testing.T) {
 	}
 }
 
+func TestLegacyRegistrationRejectsDuplicateToolAcrossPages(t *testing.T) {
+	m, db := registrationService(t)
+	s := legacyToolServer(t, `{"name":"rich","inputSchema":{"type":"object"}}`)
+	require.ErrorContains(t, m.registerMcpServer(context.Background(), s, false), "duplicate tool name")
+	var servers, tools int64
+	require.NoError(t, db.Unscoped().Model(&model.McpServer{}).Count(&servers).Error)
+	require.NoError(t, db.Unscoped().Model(&model.Tool{}).Count(&tools).Error)
+	require.Zero(t, servers)
+	require.Zero(t, tools)
+	require.Nil(t, m.mcpProxyServer.GetTool(s.Name+"__rich"))
+	require.Empty(t, m.toolInstances)
+}
+
 func TestLegacyRegistrationPreservesFullToolDefinition(t *testing.T) {
 	m, db := registrationService(t)
-	s := legacyToolServer(t, false)
+	s := legacyToolServer(t, legacySecondTool)
 	require.NoError(t, m.registerMcpServer(context.Background(), s, false))
 	var record model.Tool
 	require.NoError(t, db.First(&record, "server_id = ? AND name = ?", s.ID, "rich").Error)

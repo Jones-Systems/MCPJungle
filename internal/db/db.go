@@ -68,6 +68,10 @@ func NewDBConnection(dsn string, sqliteDBPath string) (*gorm.DB, error) {
 		dialector = postgres.Open(dsn)
 	}
 
+	return openDB(dialector)
+}
+
+func openDB(dialector gorm.Dialector) (*gorm.DB, error) {
 	c := &gorm.Config{
 		Logger: logger.Default.LogMode(logger.Silent),
 	}

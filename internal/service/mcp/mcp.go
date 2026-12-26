@@ -17,8 +17,8 @@ import (
 type ServiceConfig struct {
 	DB *gorm.DB
 
-	// RegistrationSingleWriter is proof supplied by the lifetime database guard.
-	RegistrationSingleWriter bool
+	// RegistrationWriterVerifier confirms that the open SQLite database still belongs to the lifetime guard.
+	RegistrationWriterVerifier func(context.Context) error
 
 	McpProxyServer    *server.MCPServer
 	SseMcpProxyServer *server.MCPServer

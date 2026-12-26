@@ -91,9 +91,10 @@ func decodeManagedToolDefinition(data []byte) (protocol.Tool, error) {
 	if err := json.Unmarshal(data, &fields); err != nil {
 		return protocol.Tool{}, err
 	}
-	// The current SDK represents tool titles in annotations. Preserve a wire title there when needed.
-	if title, ok := fields["title"]; ok && tool.Annotations.Title == "" {
-		_ = json.Unmarshal(title, &tool.Annotations.Title)
+	// The SDK represents display titles in annotations. The wire title takes precedence.
+	var title string
+	if raw, ok := fields["title"]; ok && json.Unmarshal(raw, &title) == nil && title != "" {
+		tool.Annotations.Title = title
 	}
 	schema, ok := fields["inputSchema"]
 	if !ok {
