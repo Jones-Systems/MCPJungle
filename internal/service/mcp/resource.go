@@ -157,6 +157,9 @@ func (m *MCPService) ReadResource(ctx context.Context, uri string) (*types.Resou
 		return nil, err
 	}
 
+	if err := authorizeServerCall(ctx, &resource.Server); err != nil {
+		return nil, err
+	}
 	session, err := m.getSession(ctx, &resource.Server)
 	if err != nil {
 		return nil, err

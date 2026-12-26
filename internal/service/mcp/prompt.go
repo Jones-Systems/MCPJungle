@@ -96,6 +96,9 @@ func (m *MCPService) GetPromptWithArgs(ctx context.Context, name string, args ma
 		)
 	}
 
+	if err := authorizeServerCall(ctx, serverModel); err != nil {
+		return nil, err
+	}
 	session, err := m.getSession(ctx, serverModel)
 	if err != nil {
 		return nil, err

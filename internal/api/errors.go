@@ -11,9 +11,13 @@ import (
 
 // handleServiceError writes the appropriate HTTP error response for a service-layer error.
 // It maps apierrors.ErrNotFound to 404 not found
-// and apierrors.ErrInvalidInput to 400 bad request.
+// apierrors.ErrForbidden to 403 and apierrors.ErrInvalidInput to 400.
 // all other errors become 500.
 func handleServiceError(c *gin.Context, err error) {
+	if errors.Is(err, apierrors.ErrForbidden) {
+		c.JSON(http.StatusForbidden, types.APIErrorResponse{Error: err.Error()})
+		return
+	}
 	if errors.Is(err, apierrors.ErrNotFound) {
 		c.JSON(http.StatusNotFound, types.APIErrorResponse{Error: err.Error()})
 		return

@@ -146,6 +146,9 @@ func (m *MCPService) InvokeTool(ctx context.Context, name string, args map[strin
 		)
 	}
 
+	if err := authorizeServerCall(ctx, serverModel); err != nil {
+		return nil, err
+	}
 	session, err := m.getSession(ctx, serverModel)
 	if err != nil {
 		return nil, err
