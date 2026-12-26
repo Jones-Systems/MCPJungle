@@ -260,7 +260,7 @@ func (s *ToolGroupService) ResolveEffectiveTools(name string) ([]string, error) 
 		return nil, err
 	}
 
-	tools, err := group.ResolveEffectiveTools(s.mcpService)
+	tools, err := group.ResolveEffectiveTools(existingGroupToolResolver{ToolResolver: s.mcpService})
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve effective tools for group %s: %w", name, err)
 	}
@@ -373,13 +373,9 @@ func (s *ToolGroupService) initToolGroupMCPServers() error {
 		mcpServer := s.newMCPServer(group.Name)
 		sseMcpServer := s.newSseMCPServer(group.Name)
 
-		toolNames, err := group.ResolveEffectiveTools(s.mcpService)
+		toolNames, err := group.ResolveEffectiveTools(existingGroupToolResolver{ToolResolver: s.mcpService})
 		if err != nil {
-			// If resolution of any server or specific tool fails for a group, the error is logged and
-			// the group is added as an empty MCP server to the proxy.
-			// This is not ideal, but it ensures that mcpjungle server startup doesn't fail.
-			// TODO: Change design to include all other servers & tools that were resolved.
-			// See https://github.com/mcpjungle/MCPJungle/issues/233
+			// Keep the proxy available if stored selectors cannot be resolved.
 			log.Printf(
 				"[ERROR] failed to resolve effective tools for tool group %s during startup; the tool group will be initialized as empty: %v",
 				group.Name,

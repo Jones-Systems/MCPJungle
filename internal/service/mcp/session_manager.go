@@ -45,7 +45,17 @@ type sessionTransition struct {
 }
 
 var errRetrySessionOpen = errors.New("session opening caller canceled")
-var errSessionClosePending = errors.New("session retirement is still in progress")
+
+type pendingSessionClose struct {
+	transition *sessionTransition
+	cause      error
+}
+
+func (e *pendingSessionClose) Error() string {
+	return "session retirement is still in progress: " + e.cause.Error()
+}
+
+func (e *pendingSessionClose) Unwrap() error { return e.cause }
 
 type replacedManagedSession struct{ session *ManagedSession }
 
@@ -318,7 +328,7 @@ func (t *sessionTransition) wait(ctx context.Context) (err error, completed bool
 func (t *sessionTransition) waitForClose(ctx context.Context) error {
 	err, completed := t.wait(ctx)
 	if !completed {
-		return &ConnectionCleanupError{Err: fmt.Errorf("%w: %w", errSessionClosePending, err)}
+		return &ConnectionCleanupError{Err: &pendingSessionClose{transition: t, cause: err}}
 	}
 	return err
 }
@@ -415,6 +425,14 @@ func (sm *SessionManager) cleanupErrorLocked(name string) error {
 
 func (sm *SessionManager) CloseSession(serverName string) error {
 	return sm.closeSession(context.Background(), serverName, nil)
+}
+
+// CloseSessionForServer retires the cached session for the specified server generation.
+// A zero createdAt matches by server ID alone.
+func (sm *SessionManager) CloseSessionForServer(serverName string, serverID uint, createdAt time.Time) error {
+	return sm.closeSession(context.Background(), serverName, func(session *ManagedSession) bool {
+		return session.ServerID == serverID && (createdAt.IsZero() || createdAt.Equal(session.ServerCreatedAt))
+	})
 }
 
 func (sm *SessionManager) InvalidateSession(serverName string, reason string) error {

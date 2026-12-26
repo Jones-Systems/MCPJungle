@@ -254,7 +254,7 @@ func TestRegistrationCloseDistinguishesCancellationAfterScheduling(t *testing.T)
 	unblockClose := sync.OnceFunc(func() { close(releaseClose) })
 	defer func() {
 		unblockClose()
-		require.NoError(t, sm.CloseSession(input.Name))
+		require.NoError(t, m.ShutdownWithError(ctx))
 	}()
 	fixture.afterClose = func() {
 		close(closing)
@@ -288,13 +288,43 @@ func TestRegistrationCloseDistinguishesCancellationAfterScheduling(t *testing.T)
 	}
 	var cleanupErr *ConnectionCleanupError
 	require.ErrorIs(t, err, context.Canceled)
-	require.ErrorAs(t, err, &registrationErr)
-	require.ErrorAs(t, err, &cleanupErr)
+	require.NotEqual(t, context.Canceled, err)
+	require.NotErrorAs(t, err, &registrationErr)
+	require.NotErrorAs(t, err, &cleanupErr)
 	row, err := m.lifecycle(ctx, input.Name)
 	require.NoError(t, err)
 	require.NotNil(t, row)
 	require.True(t, row.Fenced)
 	require.True(t, row.CleanupPending)
+}
+
+func TestCloseSessionForServerMatchesCachedGeneration(t *testing.T) {
+	const name, id = "replaced", 42
+	createdAt := time.Unix(2000, 0)
+	for _, test := range []struct {
+		name      string
+		serverID  uint
+		createdAt time.Time
+		closes    int
+	}{
+		{name: "different ID", serverID: id - 1, createdAt: createdAt},
+		{name: "reused ID", serverID: id, createdAt: createdAt.Add(-time.Second)},
+		{name: "matching generation", serverID: id, createdAt: createdAt, closes: 1},
+		{name: "ID alone", serverID: id, closes: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			sm := NewSessionManager(&SessionManagerConfig{})
+			defer sm.Shutdown()
+			fixture := &registrationFixtureTransport{}
+			sm.sessions[name] = &ManagedSession{
+				ServerName: name, ServerID: id, ServerCreatedAt: createdAt, Client: client.NewClient(fixture),
+			}
+
+			require.NoError(t, sm.CloseSessionForServer(name, test.serverID, test.createdAt))
+			require.Equal(t, test.closes, fixture.closeCalls)
+			require.Equal(t, test.closes == 0, sm.HasSession(name))
+		})
+	}
 }
 
 func TestSessionInvalidationDistinguishesCallerCancellationAndMatchesClient(t *testing.T) {

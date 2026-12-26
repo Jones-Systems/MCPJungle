@@ -141,6 +141,54 @@ func TestToolGroupUpdateAllowsOnlyPreviouslyStoredMissingServers(t *testing.T) {
 	require.Empty(t, proxy.ListTools())
 }
 
+func TestToolGroupUpdateRetainingMissingServerPreservesHealthyTools(t *testing.T) {
+	db := testhelpers.SetupTestDB(t).DB
+	var upstreams []*model.McpServer
+	for _, name := range []string{"retired-first", "retired-second", "healthy"} {
+		upstream, err := model.NewStdioServer(name, "", "fixture", nil, nil, "")
+		require.NoError(t, err)
+		upstreams = append(upstreams, upstream)
+	}
+	sse, err := model.NewSSEServer("healthy-sse", "", "http://example.test/sse", "", "")
+	require.NoError(t, err)
+	for _, upstream := range append(upstreams, sse) {
+		require.NoError(t, db.Create(upstream).Error)
+		require.NoError(t, db.Create(&model.Tool{
+			Name: "call", ServerID: upstream.ID, Enabled: true, InputSchema: datatypes.JSON(`{"type":"object"}`),
+		}).Error)
+	}
+	mcp := newTestMCPService(t, db)
+	t.Cleanup(mcp.Shutdown)
+	service, err := NewToolGroupService(db, mcp)
+	require.NoError(t, err)
+	const name = "partially-edited"
+	require.NoError(t, service.CreateToolGroup(&model.ToolGroup{
+		Name: name, IncludedServers: datatypes.JSON(`["retired-first","retired-second","healthy","healthy-sse"]`),
+	}))
+	require.NoError(t, mcp.DeregisterMcpServer("retired-first"))
+	require.NoError(t, mcp.DeregisterMcpServer("retired-second"))
+	_, err = service.UpdateToolGroup(name, &model.ToolGroup{
+		IncludedServers: datatypes.JSON(`["retired-second","healthy","healthy-sse"]`),
+	})
+	require.NoError(t, err)
+
+	t.Run("effective tools", func(t *testing.T) {
+		tools, err := service.ResolveEffectiveTools(name)
+		require.NoError(t, err)
+		require.Equal(t, []string{"healthy-sse__call", "healthy__call"}, tools)
+	})
+	t.Run("restart", func(t *testing.T) {
+		restarted, err := NewToolGroupService(db, mcp)
+		require.NoError(t, err)
+		streamable, sse, ok := restarted.GetToolGroupMCPServers(name)
+		require.True(t, ok)
+		require.Len(t, streamable.ListTools(), 1)
+		require.NotNil(t, streamable.GetTool("healthy__call"))
+		require.Len(t, sse.ListTools(), 1)
+		require.NotNil(t, sse.GetTool("healthy-sse__call"))
+	})
+}
+
 func TestDelayedToolAdditionRespectsRecreatedGroup(t *testing.T) {
 	db := setupInMemoryDB(t)
 	upstream, err := model.NewStdioServer("fixture", "", "fixture", nil, nil, "")

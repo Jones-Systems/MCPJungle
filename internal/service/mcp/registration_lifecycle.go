@@ -716,13 +716,61 @@ func (e *registrationSessionCloseError) Unwrap() error { return e.err }
 func (m *MCPService) closeRegistrationSession(ctx context.Context, name string) error {
 	err := m.sessionManager.closeSession(ctx, name, nil)
 	var cleanupErr *ConnectionCleanupError
-	if errors.As(err, &cleanupErr) {
-		if errors.Is(err, errSessionClosePending) {
-			return &registrationSessionCloseError{err: err}
-		}
+	if !errors.As(err, &cleanupErr) {
+		return err
+	}
+	pending, ok := cleanupErr.Err.(*pendingSessionClose)
+	if !ok {
 		return &registrationSessionCloseError{err: cleanupErr.Err}
 	}
-	return err
+
+	pendingErr := fmt.Errorf("registration session close still pending: %w", pending.cause)
+	r := m.registration
+	if r == nil || r.workers[name] != nil {
+		return pendingErr
+	}
+	// The caller holds the registration gate. Transfer the retirement to a
+	// worker that remains visible to retries and shutdown after cancellation.
+	if r.storage {
+		recordCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := m.db.WithContext(recordCtx).Model(&model.RegistrationLifecycle{}).
+			Where("name = ? AND fenced = ?", name, true).Update("cleanup_pending", true).Error
+		cancel()
+		if err != nil {
+			pendingErr = errors.Join(pendingErr, fmt.Errorf("persist pending registration close: %w", err))
+		}
+	}
+	w := &registrationWorker{cancel: func() {}, done: make(chan struct{})}
+	r.workers[name] = w
+	go func() {
+		err := pending.transition.waitForClose(context.Background())
+		<-r.gate
+		defer r.unlock()
+		defer close(w.done)
+		if err != nil {
+			var cleanupErr *ConnectionCleanupError
+			if errors.As(err, &cleanupErr) {
+				err = cleanupErr.Err
+			}
+			w.cleanupErr = &registrationSessionCloseError{err: err}
+			return
+		}
+		if r.workers[name] != w {
+			return
+		}
+		if r.storage {
+			recordCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			w.cleanupErr = m.db.WithContext(recordCtx).Model(&model.RegistrationLifecycle{}).
+				Where("name = ? AND fenced = ? AND cleanup_pending = ? AND state <> ?", name, true, true, "cleanup_failed").
+				Update("cleanup_pending", false).Error
+			if w.cleanupErr != nil {
+				return
+			}
+		}
+		delete(r.workers, name)
+	}()
+	return pendingErr
 }
 
 func (m *MCPService) ShutdownRegistrations(ctx context.Context) error {
