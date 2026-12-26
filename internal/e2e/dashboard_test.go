@@ -27,22 +27,75 @@ func TestDashboardRootServedInDevMode(t *testing.T) {
 	require.Contains(t, body, "MCPJungle Dashboard")
 }
 
-func TestDashboardRootHiddenInEnterpriseMode(t *testing.T) {
+func TestDashboardRootServedInEnterpriseMode(t *testing.T) {
 	env := setupE2EServer(t, model.ModeEnterprise)
-
-	resp := env.do(t, http.MethodGet, "/", nil, env.adminToken)
+	resp := env.do(t, http.MethodGet, "/", nil, "")
 	defer drain(resp)
-
-	require.Equal(t, http.StatusNotFound, resp.StatusCode)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Contains(t, resp.Header.Get("Content-Type"), "text/html")
+	body := readBody(t, resp)
+	require.Contains(t, body, "MCPJungle Dashboard")
+	_, asset, ok := strings.Cut(body, `src="/assets/`)
+	require.True(t, ok)
+	name, _, ok := strings.Cut(asset, `"`)
+	require.True(t, ok)
+	script := env.do(t, http.MethodGet, "/assets/"+name, nil, "")
+	defer drain(script)
+	require.Equal(t, http.StatusOK, script.StatusCode)
+	require.Contains(t, script.Header.Get("Content-Type"), "javascript")
 }
 
-func TestDashboardAPIHiddenInEnterpriseMode(t *testing.T) {
+func TestDashboardEnterpriseAccess(t *testing.T) {
 	env := setupE2EServer(t, model.ModeEnterprise)
+	clientToken := createMcpClient(t, env, "dashboard-client", []string{"*"})
+	for _, prefix := range []string{"/api/dashboard", "/api/v0/dashboard"} {
+		for _, route := range []struct{ method, path string }{
+			{"GET", "/overview"}, {"GET", "/diagnostics"}, {"POST", "/servers"},
+			{"PATCH", "/tools/enabled"}, {"DELETE", "/tool-groups/example"},
+			{"GET", "/oauth/callback"}, {"GET", "/oauth/session/example"}, {"DELETE", "/oauth/session/example"},
+		} {
+			for _, tc := range []struct {
+				token string
+				want  int
+			}{
+				{"", http.StatusUnauthorized}, {"unknown", http.StatusUnauthorized},
+				{env.userToken, http.StatusForbidden}, {clientToken, http.StatusForbidden},
+			} {
+				resp := env.do(t, route.method, prefix+route.path, nil, tc.token)
+				drain(resp)
+				require.Equal(t, tc.want, resp.StatusCode, "%s %s%s", route.method, prefix, route.path)
+			}
+		}
 
-	resp := env.do(t, http.MethodGet, "/api/dashboard/overview", nil, env.adminToken)
-	defer drain(resp)
+		resp := env.do(t, http.MethodGet, prefix+"/overview", nil, env.adminToken)
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		var overview struct{ Mode string }
+		decodeJSON(t, resp, &overview)
+		drain(resp)
+		require.Equal(t, "enterprise", overview.Mode)
+	}
+}
 
-	require.Equal(t, http.StatusNotFound, resp.StatusCode)
+func TestDashboardCrossOriginDenied(t *testing.T) {
+	for _, mode := range []model.ServerMode{model.ModeDev, model.ModeEnterprise} {
+		env := setupE2EServer(t, mode)
+		for _, prefix := range []string{"/api/dashboard", "/api/v0/dashboard"} {
+			for _, route := range []struct{ method, path string }{
+				{"GET", "/overview"}, {"POST", "/servers"}, {"GET", "/oauth/callback?state=test"},
+			} {
+				req, err := http.NewRequest(route.method, env.baseURL+prefix+route.path, nil)
+				require.NoError(t, err)
+				req.Header.Set("Origin", "https://other.example")
+				if mode == model.ModeEnterprise {
+					req.Header.Set("Authorization", "Bearer "+env.adminToken)
+				}
+				resp, err := http.DefaultClient.Do(req)
+				require.NoError(t, err)
+				drain(resp)
+				require.Equal(t, http.StatusForbidden, resp.StatusCode, "%s %s%s", mode, prefix, route.path)
+			}
+		}
+	}
 }
 
 func TestDashboardAPIEmptyStates(t *testing.T) {
@@ -586,4 +639,100 @@ func readBody(t *testing.T, resp *http.Response) string {
 	body, err := io.ReadAll(resp.Body)
 	require.NoError(t, err)
 	return string(body)
+}
+
+func TestDashboardEnterpriseOAuthReturnNeedsAuthenticatedCompletion(t *testing.T) {
+	env := setupE2EServer(t, model.ModeEnterprise)
+	upstream := newMockOAuthMCPServer(t)
+	register := env.do(t, http.MethodPost, "/api/v0/dashboard/servers", map[string]any{
+		"name": "enterprise", "transport": "streamable_http", "url": upstream.server.URL + "/mcp",
+		"oauth_redirect_uri": "https://other.example/callback",
+	}, env.adminToken)
+	defer drain(register)
+	require.Equal(t, http.StatusAccepted, register.StatusCode)
+	var result types.RegisterServerResult
+	decodeJSON(t, register, &result)
+	auth := result.AuthorizationRequired
+	require.NotNil(t, auth)
+	require.NotContains(t, auth.AuthorizationURL, env.adminToken)
+	provider, err := url.Parse(auth.AuthorizationURL)
+	require.NoError(t, err)
+	require.Equal(t, env.baseURL+"/dashboard/oauth/return", provider.Query().Get("redirect_uri"))
+
+	// The provider navigation can load the return page, but cannot authorize a server.
+	landing, err := http.Get(auth.AuthorizationURL)
+	require.NoError(t, err)
+	defer drain(landing)
+	require.Equal(t, http.StatusOK, landing.StatusCode)
+	require.Equal(t, "no-referrer", landing.Header.Get("Referrer-Policy"))
+	require.Contains(t, readBody(t, landing), "MCPJungle Dashboard")
+	params := landing.Request.URL.Query()
+	body := map[string]string{"code": params.Get("code"), "state": params.Get("state")}
+	path := "/api/v0/upstream_oauth/sessions/" + auth.SessionID + "/complete"
+	unauthorized := env.do(t, http.MethodPost, path, body, "")
+	drain(unauthorized)
+	require.Equal(t, http.StatusUnauthorized, unauthorized.StatusCode)
+	checkStatus := func(want string) {
+		t.Helper()
+		resp := env.do(t, http.MethodGet, "/api/dashboard/oauth/session/"+auth.SessionID, nil, env.adminToken)
+		defer drain(resp)
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		var session struct{ Status string }
+		decodeJSON(t, resp, &session)
+		require.Equal(t, want, session.Status)
+	}
+	checkStatus("pending")
+	response := env.do(t, http.MethodPost, path, body, env.adminToken)
+	drain(response)
+	require.Equal(t, http.StatusCreated, response.StatusCode)
+	checkStatus("completed")
+}
+
+func TestDashboardEnterpriseGroupUsesServerAllowList(t *testing.T) {
+	env := setupE2EServer(t, model.ModeEnterprise)
+	upstream := newMockPublicMCPServer(t)
+	register := env.do(t, http.MethodPost, "/api/dashboard/servers", map[string]any{
+		"name": "pilot-server", "transport": "streamable_http", "url": upstream.server.URL + "/mcp",
+	}, env.adminToken)
+	drain(register)
+	require.Equal(t, http.StatusCreated, register.StatusCode)
+	const tool = "pilot-server__echo"
+	group := env.do(t, http.MethodPost, "/api/v0/dashboard/tool-groups", map[string]any{
+		"name": "pilot-group", "tools": []string{tool},
+	}, env.adminToken)
+	drain(group)
+	require.Equal(t, http.StatusCreated, group.StatusCode)
+	denied := env.do(t, http.MethodGet, "/v0/groups/pilot-group/mcp", nil, env.adminToken)
+	drain(denied)
+	require.Equal(t, http.StatusUnauthorized, denied.StatusCode)
+
+	for _, tc := range []struct {
+		name, allow string
+		allowed     bool
+	}{
+		{"wildcard", "*", true}, {"server", "pilot-server", true}, {"group-only", "pilot-group", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			token := createMcpClient(t, env, tc.name, []string{tc.allow})
+			client := newGroupMCPClient(t, env, "pilot-group", token)
+			defer client.Close()
+			tools, err := client.ListTools(t.Context(), mcp.ListToolsRequest{})
+			require.NoError(t, err)
+			if tc.allowed {
+				require.Equal(t, []string{tool}, toolResultNames(tools.Tools))
+			} else {
+				require.Empty(t, tools.Tools)
+			}
+			result, err := client.CallTool(t.Context(), mcp.CallToolRequest{
+				Params: mcp.CallToolParams{Name: tool, Arguments: map[string]any{"msg": "pilot"}},
+			})
+			if !tc.allowed {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.False(t, result.IsError)
+			require.Contains(t, result.Content, mcp.TextContent{Type: "text", Text: "public echo: pilot"})
+		})
+	}
 }

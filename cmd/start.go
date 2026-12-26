@@ -592,6 +592,10 @@ func runStartServer(cmd *cobra.Command, args []string) error {
 			return fmt.Errorf("failed to get server mode: %v", err)
 		}
 		if desiredServerMode != mode {
+			if mode == model.ModeDev && desiredServerMode == model.ModeEnterprise && dsn == "" {
+				return fmt.Errorf("server is already initialized in development mode, cannot start in enterprise mode. " +
+					"Keep the existing SQLite database. To set up a separate enterprise server, use --sqlite-db-path with a new file, then run mcpjungle init-server. Registrations are not copied")
+			}
 			return fmt.Errorf(
 				"server is already initialized in %s mode, cannot start in %s mode",
 				mode, desiredServerMode,

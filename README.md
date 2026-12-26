@@ -875,7 +875,9 @@ mcpjungle init-server
 
 This will create an admin user in the server and store its API access token in your home directory (`~/.mcpjungle.conf`).
 
-You can then use the mcpjungle cli to make authenticated requests to the server.
+Use this admin token to sign in to the dashboard at `/` or make authenticated CLI requests. Development mode opens the dashboard without a prompt.
+
+An initialized development database keeps its mode. For a separate enterprise setup, use a fresh database and follow the [dashboard and SQLite transition guide](docs/guides/dashboard.mdx).
 
 ### Access Control
 

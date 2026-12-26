@@ -1,6 +1,8 @@
 import { Fragment, useEffect, useMemo, useState } from "react";
 import logoUrl from "@repo-assets/logo.png";
-import { api } from "@/lib/api";
+import { createDashboardAPI, type DashboardAPI } from "@/lib/api";
+import { AdminSignIn } from "@/components/AdminSignIn";
+import { listenForOAuthReturn } from "@/lib/oauth-return";
 import { createOAuthCancellation } from "@/lib/register-oauth";
 import type {
   AppSection,
@@ -455,7 +457,26 @@ function createInitialToolGroupForm(): ToolGroupFormState {
   };
 }
 
+interface DashboardSession {
+  api: DashboardAPI;
+  initialOverview?: DashboardOverviewResponse;
+}
+
 export default function App() {
+  const [session, setSession] = useState<DashboardSession | null>(() => ({
+    api: createDashboardAPI("", () => setSession(null)),
+  }));
+
+  async function signIn(token: string) {
+    const api = createDashboardAPI(token, () => setSession(null));
+    const initialOverview = await api.overview();
+    setSession({ api, initialOverview });
+  }
+
+  return session ? <Dashboard {...session} /> : <AdminSignIn onSignIn={signIn} />;
+}
+
+function Dashboard({ api, initialOverview }: DashboardSession) {
   const [section, setSection] = useState<AppSection>("servers");
   const [loadState, setLoadState] = useState<LoadState>("loading");
   const [errorMessage, setErrorMessage] = useState("");
@@ -488,8 +509,9 @@ export default function App() {
     }
     setErrorMessage("");
     try {
-      const [overview, servers, tools, toolGroups, prompts, resources, diagnostics] = await Promise.all([
-        api.overview(),
+      // Verify access once before requesting the rest of the inventory.
+      const overview = !silent && initialOverview ? initialOverview : await api.overview();
+      const [servers, tools, toolGroups, prompts, resources, diagnostics] = await Promise.all([
         api.servers(),
         api.tools(),
         api.toolGroups(),
@@ -763,7 +785,15 @@ export default function App() {
     if (!registerOAuth) {
       return;
     }
-    window.open(registerOAuth.authorization.authorization_url, "_blank", "noopener,noreferrer");
+    const url = new URL(registerOAuth.authorization.authorization_url);
+    if (api.signedIn) {
+      const redirect = url.searchParams.get("redirect_uri");
+      if (!redirect || new URL(redirect).origin !== window.location.origin || !url.searchParams.get("state")) {
+        setRegisterOAuth({ ...registerOAuth, error: "Open the dashboard at the configured public URL and start over." });
+        return;
+      }
+    }
+    window.open(url, "_blank", "noopener,noreferrer");
     setRegisterOAuth((current) =>
       current
         ? {
@@ -837,8 +867,29 @@ export default function App() {
       }
     }
 
+    const stopListening = api.signedIn
+      ? listenForOAuthReturn(registerOAuth.authorization.authorization_url, async (code, state) => {
+          if (controller.signal.aborted) return;
+          try {
+            if (code) {
+              await api.completeOAuthSession(sessionID, code, state);
+            } else {
+              await api.cancelOAuthSession(sessionID);
+            }
+            // The poller owns terminal results, including cancellation races.
+          } catch {
+            if (!controller.signal.aborted) {
+              setRegisterOAuth((current) => current?.authorization.session_id === sessionID
+                ? { ...current, error: "Could not submit the OAuth response. Check the registration or start over." }
+                : current);
+            }
+          }
+        })
+      : undefined;
+
     void pollOAuthSession();
     return () => {
+      stopListening?.();
       controller.abort();
       window.clearTimeout(timer);
     }
@@ -972,6 +1023,9 @@ export default function App() {
                 <code title={overview.endpoints[0].url}>{overview.endpoints[0].url}</code>
                 <CopyButton ariaLabel="Copy endpoint" title="Copy endpoint" value={overview.endpoints[0].url} />
               </div>
+            ) : null}
+            {api.signedIn ? (
+              <button className="secondary-action" onClick={api.signOut} type="button">Sign out</button>
             ) : null}
           </div>
         </header>

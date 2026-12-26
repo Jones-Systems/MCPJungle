@@ -2,12 +2,14 @@ package api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/mcpjungle/mcpjungle/internal/model"
+	"github.com/mcpjungle/mcpjungle/pkg/apierrors"
 	"github.com/mcpjungle/mcpjungle/pkg/types"
 )
 
@@ -37,31 +39,15 @@ func (s *Server) requireInitialized() gin.HandlerFunc {
 	}
 }
 
-// requireDashboardMode returns 404 if mcpjungle server is not running in development mode.
-// It is mainly used for frontend routes, since frontend is currently only allowed in dev mode.
-func (s *Server) requireDashboardMode() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		mode, exists := c.Get("mode")
-		if !exists {
-			c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "server mode not found in context"})
-			return
-		}
-		currentMode, ok := mode.(model.ServerMode)
-		if !ok {
-			c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "invalid server mode in context"})
-			return
-		}
-		if currentMode != model.ModeDev {
-			c.AbortWithStatus(http.StatusNotFound)
-			return
-		}
-		c.Next()
-	}
-}
-
 // verifyUserAuthForAPIAccess is middleware that checks for a valid user token if the server is in enterprise mode.
 // this middleware doesn't care about the role of the user, it just verifies that they're authenticated.
 func (s *Server) verifyUserAuthForAPIAccess() gin.HandlerFunc {
+	return s.verifyUserToken(false)
+}
+
+// The dashboard distinguishes a valid MCP client (403) from an unknown
+// credential (401). Other user APIs keep their existing 401 behavior.
+func (s *Server) verifyUserToken(distinguishClients bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		mode, exists := c.Get("mode")
 		if !exists {
@@ -90,7 +76,14 @@ func (s *Server) verifyUserAuthForAPIAccess() gin.HandlerFunc {
 		// Verify that the token is valid and corresponds to a user
 		authenticatedUser, err := s.userService.GetUserByAccessToken(token)
 		if err != nil {
-			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "invalid access token: " + err.Error()})
+			// An MCP client is a known principal but can never act as a user.
+			if distinguishClients && errors.Is(err, apierrors.ErrNotFound) && s.mcpClientService != nil {
+				if _, err := s.mcpClientService.GetClientByToken(token); err == nil {
+					c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "a user access token is required"})
+					return
+				}
+			}
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "invalid access token"})
 			return
 		}
 

@@ -3,15 +3,28 @@ title: "Dashboard UI"
 description: "Manage mcp servers through the mcpjungle Dashboard UI"
 ---
 
-Mcpjungle let you manage your MCP servers and other entities through a Web UI.
-
-Once your server is running, you can open this dashboard in your browser at [http://localhost:8080/](http://localhost:8080/) or whatever port the server process is listening on.
+Open the dashboard at [http://127.0.0.1:8080/](http://127.0.0.1:8080/) or your server's configured address after initialization.
 
 ![MCPJungle dashboard UI](/images/dashboard-ui.png)
 
-The Dashboard is currently only supported when running mcpjungle in [development mode](/core-concepts#development-mode-vs-enterprise-mode).
+In **development mode**, the dashboard opens directly. Keep the server accessible only to trusted clients.
+
+In **enterprise mode**, sign in with the admin access token saved by `mcpjungle init-server` in the initializing user's `~/.mcpjungle.conf`. Use a trusted HTTPS address for remote access. A standard user token, MCP client token or initialization token cannot grant dashboard access.
+
+The dashboard holds the admin token in memory for the current tab. **Sign out**, reload or close the tab to clear it. Signing out leaves the admin token valid for the CLI.
+
+When registering a server with OAuth, keep the dashboard tab open. Complete authorization in the new tab and return to the dashboard to check the result. If you set `MCPJUNGLE_PUBLIC_URL`, open the dashboard at that origin.
+
+## Moving from development to enterprise
+
+The database records the mode at initialization. Starting with `--enterprise` or `SERVER_MODE=enterprise` refuses an initialized development database. Schema migrations during startup do not convert its mode.
+
+1. Back up your development database and CLI configuration. Keep the original database for rollback. To carry over definitions, run `mcpjungle export` against the development server and check for warnings. Protect the export because it can contain secrets.
+2. For SQLite, start the enterprise server with `mcpjungle start --enterprise --sqlite-db-path ./enterprise.db` using a new file. Keep the same path and mode on later starts. PostgreSQL settings take precedence over the SQLite path.
+3. Before exposing the service, run `mcpjungle init-server` against the new server. Specify `--registry` if the saved CLI address points elsewhere. If you configured `MCPJUNGLE_INIT_TOKEN`, supply it to both processes. Initialization creates the admin user and replaces the local CLI configuration.
+4. Review and register server definitions with `mcpjungle register --conf <file>`, then restore groups with `mcpjungle create group --conf <file>`. Reauthorize OAuth servers and check enabled states. The export omits OAuth access and refresh tokens and live sessions.
+5. Create separate MCP client tokens, allow the required server names and update each client before switching traffic. A group URL limits the available tools. Its group name alone does not grant access to the underlying servers.
 
 <Note>
-  Dashboard is currently a Beta feature. The CLI remains the most complete management interface today, and the Dashboard UI is also available for local/dev visibility and common management tasks.
-  Please report any issues or feedback you have.
+  The dashboard is in beta. The CLI remains the most complete management interface.
 </Note>

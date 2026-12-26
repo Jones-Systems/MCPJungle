@@ -12,6 +12,8 @@ import (
 	"github.com/mcpjungle/mcpjungle/pkg/apierrors"
 )
 
+const dashboardOAuthReturn = "/dashboard/oauth/return"
+
 func (s *Server) dashboardOAuthCallbackHandler() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		ctx := c.Request.Context()

@@ -2,7 +2,7 @@
 
 ## 1. What the dashboard is
 
-The Dashboard UI is served by the MCPJungle Go server at `/` in development mode.
+The Dashboard UI is served by the MCPJungle Go server at `/` after initialization in development and enterprise modes.
 
 ## 2. Frontend architecture
 
@@ -59,6 +59,7 @@ When `DashboardService` is available, the server registers:
 - `GET /`
 - `GET /index.html`
 - `GET /assets/*filepath`
+- `GET /dashboard/oauth/return` (enterprise OAuth return page)
 
 These routes are backed by `dashboardui.FileServer()` from internal/dashboardui/embed.go.
 
@@ -240,41 +241,15 @@ Dashboard UI routes:
 - `GET /`
 - `GET /index.html`
 - `GET /assets/*filepath`
+- `GET /dashboard/oauth/return` (enterprise OAuth return page)
 
-Dashboard API routes are under:
+### Access and sign-in
 
-- `/api/dashboard/...`
+The server checks initialization before serving the static bundle. The same handlers serve `/api/dashboard/...` and `/api/v0/dashboard/...`. Both groups use `verifyUserToken(true)` and `requireAdminUser()` in internal/api/middleware.go. Host and browser-origin checks run before routing in both modes.
 
-### How `/` serves the dashboard
+Development mode allows access without a token. Enterprise mode requires an admin bearer token for every dashboard API call, including OAuth sessions and callbacks. A missing or invalid token returns `401`. A standard user or MCP client token returns `403`.
 
-The router uses `dashboardui.FileServer()` and wraps it with:
-
-- `s.requireInitialized()`
-- `requireDashboardMode`
-
-### How local/dev mode is checked
-
-Dashboard mode gating is in internal/api/middleware.go.
-
-`requireDashboardMode()` checks the current server mode from request context and only allows the dashboard when:
-
-- `mode == model.ModeDev`
-
-Otherwise it returns:
-
-- `404 Not Found`
-
-This is intentional so the dashboard is local/dev only.
-
-### What happens in enterprise mode
-
-If MCPJungle is started with:
-
-```bash
-mcpjungle start --enterprise
-```
-
-or `SERVER_MODE=enterprise`, dashboard UI routes and dashboard API routes return `404`.
+The UI requests the overview first. A `401` opens **Admin sign-in**. The API client keeps the token in memory and sends it only in the Authorization header on same-origin requests. Sign-out discards the client and unmounts the dashboard.
 
 ### How static assets are wired
 
@@ -316,6 +291,7 @@ Handlers live in:
 - `POST /api/dashboard/servers`
 - `DELETE /api/dashboard/servers/:name`
 - `PATCH /api/dashboard/servers/:name/enabled`
+- `PATCH /api/dashboard/tools/enabled` and `PATCH /api/dashboard/prompts/enabled` accept the name in JSON, including names containing slashes.
 - `PATCH /api/dashboard/tools/:name/enabled`
 - `PATCH /api/dashboard/prompts/:name/enabled`
 - `POST /api/dashboard/tool-groups`
@@ -325,6 +301,7 @@ Handlers live in:
 
 - `GET /api/dashboard/oauth/callback`
 - `GET /api/dashboard/oauth/session/:id`
+- `DELETE /api/dashboard/oauth/session/:id`
 
 ### Common patterns
 
@@ -388,33 +365,11 @@ The browser frontend cannot do that, so the dashboard uses the MCPJungle Go serv
 
 ### Current dashboard OAuth flow
 
-1. User submits `+ Add Server` in the dashboard.
-2. Backend tries normal registration in internal/api/dashboard_mutations.go.
-3. If upstream OAuth is required, backend retries registration with:
-
-```text
-<base-url>/api/dashboard/oauth/callback
-```
-
-4. If the upstream server returns `AuthorizationRequired`, the backend returns `202 Accepted` with:
-   - `authorization_required.session_id`
-   - `authorization_required.authorization_url`
-   - `authorization_required.expires_at`
-5. Frontend opens the authorization URL in a new tab.
-6. Frontend polls:
-
-```text
-/api/dashboard/oauth/session/:id
-```
-
-7. Upstream OAuth redirects back to:
-
-```text
-/api/dashboard/oauth/callback
-```
-
-8. Backend completes the upstream OAuth session.
-9. Frontend sees completion via polling, closes the modal flow, and refreshes dashboard data.
+1. The dashboard submits a registration. The server derives the redirect from a trusted request authority or `MCPJUNGLE_PUBLIC_URL`. It ignores any redirect supplied by the form.
+2. When OAuth is required, the server returns `202 Accepted` with the session ID, authorization URL and expiry. **Continue OAuth** opens the provider in a new tab and starts polling `/api/dashboard/oauth/session/:id`.
+3. In development, the provider redirects to `/api/dashboard/oauth/callback`. The handler checks the pending state and completes the session.
+4. In enterprise, the provider redirects to `/dashboard/oauth/return`. This page serves only the app shell. It passes the response through a same-origin `BroadcastChannel` named for the pending state. Keep the original tab open at the configured origin. That tab submits the code and state to the authenticated `POST /api/v0/upstream_oauth/sessions/:id/complete` endpoint. The server checks the state before exchange.
+5. The dashboard refreshes the inventory on completion. **Start over** cancels the selected attempt.
 
 ### Important implementation files
 
@@ -423,6 +378,7 @@ The browser frontend cannot do that, so the dashboard uses the MCPJungle Go serv
 - Dashboard callback + polling: internal/api/dashboard_oauth.go
 - Upstream OAuth service logic: internal/service/mcp/upstream_oauth.go
 - Frontend registration modal: web/dashboard/src/App.tsx
+- Enterprise return page and channel: web/dashboard/src/main.tsx and web/dashboard/src/lib/oauth-return.ts
 - Frontend API helpers: web/dashboard/src/lib/api.ts
 
 ### Important constraints
@@ -542,6 +498,7 @@ From `web/dashboard`:
 
 ```bash
 npm run typecheck
+npm test
 npm run build
 ```
 
@@ -562,6 +519,16 @@ Useful test files include:
 
 - internal/e2e/dashboard_test.go
 - internal/e2e/tool_groups_test.go
+
+### Sign-in and sign-out checks
+
+Use separate disposable databases for each mode. Build the embedded assets first and use the Go-served page. Run `npm test` in `web/dashboard` for the request, sign-out and OAuth regressions.
+
+- Open `/` or `/index.html` in development. The **Servers** view should appear without a prompt.
+- Initialize a fresh enterprise database as described in the [dashboard guide](/guides/dashboard). Open `/` without a token. The **Admin access token** field should receive focus.
+- Try an invalid token and then an MCP client token. Check the error in each case. The server inventory must remain hidden.
+- Sign in with the disposable admin token. Open **System Info**, return to **Servers**, then choose **Sign out**. The sign-in form should be empty. Reload and verify the same result.
+- For an OAuth registration, check the return page and the original tab as described in section 7. Sign out and stop both test servers when finished. Keep test data separate from existing installations.
 
 ### Manual smoke-test checklist
 
@@ -616,15 +583,9 @@ Remember:
 - `http://localhost:5173/` uses live source + Vite
 - `http://localhost:8080/` uses built/copied/embedded assets
 
-### Dashboard returns 404
+### Dashboard does not open
 
-Check:
-
-- MCPJungle is running in dev mode, not enterprise mode
-- you started the real server
-- the server is initialized
-
-The dashboard intentionally returns `404` outside development mode. See internal/api/middleware.go.
+Check that the running server has the current embedded bundle and is initialized. If enterprise sign-in fails, check the admin token and the configured host and origin. See the [dashboard setup guide](/guides/dashboard) for SQLite mode changes.
 
 ### API calls fail
 
@@ -644,7 +605,7 @@ Check:
 
 - the backend returned an authorization URL
 - the auth tab actually opened
-- the upstream provider redirected back to `/api/dashboard/oauth/callback`
+- the provider returned to `/api/dashboard/oauth/callback` in development or `/dashboard/oauth/return` in enterprise
 - polling to `/api/dashboard/oauth/session/:id` is succeeding
 - the session did not expire
 

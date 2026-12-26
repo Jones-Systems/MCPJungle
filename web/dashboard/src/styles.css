@@ -1405,3 +1405,43 @@ button:disabled {
     overflow-x: auto;
   }
 }
+
+.auth-screen {
+  display: grid;
+  place-items: center;
+  min-height: 100vh;
+  padding: var(--radius-lg);
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.auth-panel {
+  width: min(100%, 26rem);
+  padding: var(--radius-xl);
+  overflow-wrap: anywhere;
+}
+
+.auth-panel h1 {
+  margin: 0 0 var(--radius-lg);
+  font-size: 1.5rem;
+}
+
+.auth-panel .eyeline {
+  line-height: 1.5;
+}
+
+.auth-panel .form-input,
+.auth-panel .primary-action {
+  min-width: 0;
+  min-height: 2.75rem;
+}
+
+.auth-panel .primary-action[aria-disabled="true"] {
+  cursor: wait;
+  background: var(--muted);
+}
+
+.auth-panel :focus-visible,
+.topbar .secondary-action:focus-visible {
+  outline: 2px solid var(--accent-deep);
+  outline-offset: 2px;
+}

@@ -54,6 +54,7 @@ func TestServerEnvironmentVisibilityAndBearer(t *testing.T) {
 		env        bool
 	}{
 		{"/api/v0/servers", "user-token", 401, false},
+		{"/api/v0/servers", "Bearer client-token", 401, false},
 		{"/api/v0/servers", "Bearer user-token", 200, false},
 		{"/api/v0/servers", "Bearer admin-token", 200, true},
 		{"/mcp", "client-token", 401, false},
@@ -130,4 +131,10 @@ func TestBrowserCallbackPolicy(t *testing.T) {
 	w = httptest.NewRecorder()
 	s.Router().ServeHTTP(w, req)
 	require.Equal(t, 400, w.Code)
+
+	enterprise := accessFixture(t, model.ModeEnterprise)
+	req.Header.Set("Authorization", "Bearer admin-token")
+	w = httptest.NewRecorder()
+	enterprise.Router().ServeHTTP(w, req)
+	require.Equal(t, 403, w.Code)
 }

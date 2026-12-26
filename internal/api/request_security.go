@@ -149,9 +149,11 @@ func (p requestPolicy) sameOriginRequest(r *http.Request) bool {
 		switch strings.ToLower(strings.TrimSpace(sites[0])) {
 		case "same-origin", "same-site", "none":
 		case "cross-site":
-			// Providers return via top-level navigation. The callback validates the pending state.
+			// Only the development callback uses a top-level provider return.
+			// Never admit an authenticated API request through this exception.
 			return r.Method == http.MethodGet && r.URL.Path == "/api/dashboard/oauth/callback" &&
-				len(origins) == 0 && r.Header.Get("Sec-Fetch-Mode") == "navigate" &&
+				len(origins) == 0 && len(r.Header.Values("Authorization")) == 0 &&
+				r.Header.Get("Sec-Fetch-Mode") == "navigate" &&
 				r.Header.Get("Sec-Fetch-Dest") == "document" && r.URL.Query().Get("state") != ""
 		default:
 			return false

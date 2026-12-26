@@ -199,7 +199,11 @@ func (s *Server) Router() http.Handler {
 // setupRouter sets up the Gin router with the MCP proxy server and API endpoints.
 func (s *Server) setupRouter() (*gin.Engine, error) {
 	gin.SetMode(gin.ReleaseMode)
-	r := gin.Default()
+	// OAuth navigation URLs carry one-time codes and state.
+	r := gin.New()
+	r.Use(gin.LoggerWithConfig(gin.LoggerConfig{SkipPaths: []string{
+		dashboardOAuthReturn, "/api/dashboard/oauth/callback", V0ApiPathPrefix + "/dashboard/oauth/callback",
+	}}), gin.Recovery())
 
 	// if otel is enabled, setup prometheus metrics endpoint
 	if s.otelProviders != nil && s.otelProviders.IsEnabled() {
@@ -230,16 +234,24 @@ func (s *Server) setupRouter() (*gin.Engine, error) {
 	r.POST("/init", requireJSON, s.registerInitServerHandler())
 
 	requireEnterpriseMode := s.requireServerMode(model.ModeEnterprise)
-	requireDashboardMode := s.requireDashboardMode()
 
 	if s.dashboardService != nil {
 		dashboardFileServer, err := dashboardui.FileServer()
 		if err != nil {
 			return nil, err
 		}
-		r.GET("/", s.requireInitialized(), requireDashboardMode, gin.WrapH(dashboardFileServer))
-		r.GET("/index.html", s.requireInitialized(), requireDashboardMode, gin.WrapH(dashboardFileServer))
-		r.GET("/assets/*filepath", s.requireInitialized(), requireDashboardMode, gin.WrapH(dashboardFileServer))
+		serveDashboard := func(c *gin.Context) {
+			c.Header("Cache-Control", "no-store")
+			c.Header("Referrer-Policy", "no-referrer")
+			c.Request.URL.Path = "/"
+			dashboardFileServer.ServeHTTP(c.Writer, c.Request)
+		}
+		r.GET("/", s.requireInitialized(), serveDashboard)
+		r.GET("/index.html", s.requireInitialized(), serveDashboard)
+		r.GET("/assets/*filepath", s.requireInitialized(), gin.WrapH(dashboardFileServer))
+		// A provider redirect cannot carry an admin header. Serve only the SPA
+		// here. The original, authenticated tab submits the authorization code.
+		r.GET(dashboardOAuthReturn, s.requireInitialized(), serveDashboard)
 	}
 
 	// Set up the MCP proxy server on /mcp
@@ -392,12 +404,9 @@ func (s *Server) setupRouter() (*gin.Engine, error) {
 	}
 
 	if s.dashboardService != nil {
-		dashboardAPI := r.Group(
-			"/api/dashboard",
-			s.requireInitialized(),
-			requireDashboardMode,
-		)
-		{
+		// Keep the original dashboard URLs and the versioned API on one policy.
+		for _, prefix := range []string{"/api/dashboard", V0ApiPathPrefix + "/dashboard"} {
+			dashboardAPI := r.Group(prefix, s.requireInitialized(), s.verifyUserToken(true), s.requireAdminUser())
 			dashboardAPI.GET("/overview", s.dashboardOverviewHandler())
 			dashboardAPI.GET("/servers", s.dashboardServersHandler())
 			dashboardAPI.POST("/servers", requireJSON, s.dashboardRegisterServerHandler())
