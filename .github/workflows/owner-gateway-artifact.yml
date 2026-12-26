@@ -71,8 +71,8 @@ jobs:
             cleanup() {
               status=$?
               if [[ -n "$server_pid" ]]; then
-                kill -TERM "$server_pid" 2>/dev/null || true
-                wait "$server_pid" || true
+                kill -KILL "$server_pid" 2>/dev/null || true
+                wait "$server_pid" 2>/dev/null || true
               fi
               if (( status != 0 )) && [[ -f "$smoke_dir/gateway.log" ]]; then
                 cat "$smoke_dir/gateway.log"
@@ -87,7 +87,7 @@ jobs:
             "$artifact_dir/mcpjungle" --version | tee version.txt
             grep -Fxq "MCPJungle $version" version.txt
             env -i HOME="$smoke_dir" TMPDIR="$smoke_dir" PATH="$PATH" OTEL_ENABLED=false \
-              timeout --kill-after=10s 1m "$artifact_dir/mcpjungle" start \
+              "$artifact_dir/mcpjungle" start \
               --host 127.0.0.1 --port 18780 --sqlite-db-path "$smoke_dir/gateway.db" >gateway.log 2>&1 &
             server_pid=$!
             base_url=http://127.0.0.1:18780
@@ -96,8 +96,18 @@ jobs:
             grep -Fq '<title>MCPJungle Dashboard</title>' dashboard.html
             test -s gateway.db
             kill -TERM "$server_pid"
-            wait "$server_pid"
+            shutdown_deadline=$((SECONDS + 10))
+            while kill -0 "$server_pid" 2>/dev/null; do
+              if (( SECONDS >= shutdown_deadline )); then
+                echo "Gateway shutdown timed out" >&2
+                exit 1
+              fi
+              sleep 0.1
+            done
+            server_status=0
+            wait "$server_pid" || server_status=$?
             server_pid=
+            (( server_status == 0 )) || exit "$server_status"
             grep -F 'Server gracefully stopped' gateway.log
           )
 
