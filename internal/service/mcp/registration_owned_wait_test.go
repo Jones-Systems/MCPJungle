@@ -70,6 +70,9 @@ func TestTransportOwnedRegistrationStdioFixture(t *testing.T) {
 		data, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": request.ID, "result": result})
 		fmt.Println(string(data))
 	}
+	if scanner.Err() == nil && os.Getenv("MCPJUNGLE_OWNED_FAIL_ON_EOF") == "1" {
+		os.Exit(23)
+	}
 	os.Exit(0)
 }
 
@@ -254,9 +257,18 @@ func TestTransportOwnedRegistrationFailedDrainDeclinesCapability(t *testing.T) {
 }
 
 func TestTransportOwnedStatefulSessionSurvivesRequestAndRetires(t *testing.T) {
+	testOwnedStatefulRetirement(t, nil, 0)
+}
+
+func TestTransportOwnedStatefulNonzeroExitRetires(t *testing.T) {
+	testOwnedStatefulRetirement(t, map[string]string{"MCPJUNGLE_OWNED_FAIL_ON_EOF": "1"}, 23)
+}
+
+func testOwnedStatefulRetirement(t *testing.T, env map[string]string, wantExit int) {
+	t.Helper()
 	root, commands := transportOwnedRegistrationHarness(t)
 	m, _ := registrationService(t)
-	s := transportOwnedRegistrationFixture(t, root, "owned-stateful", nil)
+	s := transportOwnedRegistrationFixture(t, root, "owned-stateful", env)
 	s.SessionMode = types.SessionModeStateful
 	input := registrationInputFor(t, s)
 	if err := m.RegisterManagedMcpServer(context.Background(), input, s); err != nil {
@@ -282,7 +294,15 @@ func TestTransportOwnedStatefulSessionSurvivesRequestAndRetires(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Deregistration synchronizes the transport-owned close before reading ProcessState.
-	assertOwnedTransportWait(t, commands())
+	reaped := commands()
+	assertOwnedTransportWait(t, reaped)
+	if got := reaped[1].ProcessState.ExitCode(); got != wantExit {
+		t.Fatalf("stateful child exited with %d, want %d", got, wantExit)
+	}
+	row, err := m.lifecycle(context.Background(), s.Name)
+	if err != nil || row == nil || !registrationRetired(row) {
+		t.Fatalf("registration did not retire: row=%+v err=%v", row, err)
+	}
 	if m.sessionManager.HasSession(s.Name) {
 		t.Fatal("terminal retirement retained the session")
 	}

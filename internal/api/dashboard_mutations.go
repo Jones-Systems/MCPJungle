@@ -79,7 +79,7 @@ func (s *Server) dashboardRegisterServerHandler() gin.HandlerFunc {
 func (s *Server) dashboardDeleteServerHandler() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if err := s.mcpService.DeregisterMcpServer(c.Param("name")); err != nil {
-			handleServiceError(c, err)
+			registrationContractError(c, err)
 			return
 		}
 		c.JSON(http.StatusOK, gin.H{"deleted": true})
