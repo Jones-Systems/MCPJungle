@@ -20,10 +20,11 @@ main push. It runs the complete ordinary Go suite, including its fast
 integration package (about 28 seconds of test execution in the qualification
 baseline).
 
-Advisory automated checks: **`Native Go tests (macOS)`** and
-**`Shell integration (Linux)`**. Native Go checks run for platform-relevant
-PR/main changes and on manual qualification. Shell integration runs
-on scheduled/manual qualification. Both workflows support manual dispatch.
+Advisory automated checks include **`Native Go tests (macOS)`**,
+**`Shell integration (Linux)`**, and **`Linux x86-64 gateway artifact`**. Native
+Go checks run for platform-relevant PR/main changes. Shell integration runs
+on schedule. The gateway artifact builds on build-relevant PRs and every main
+push. All three workflows support manual dispatch.
 The workflows use concurrency cancellation for superseded PR runs. These names
 are source policy; this change does not configure branch protection.
 

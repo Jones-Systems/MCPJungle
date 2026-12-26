@@ -1,0 +1,138 @@
+name: Owner gateway artifact
+
+on:
+  pull_request:
+    paths:
+      - '**/*.go'
+      - 'go.mod'
+      - 'go.sum'
+      - 'web/dashboard/**'
+      - 'assets/**'
+      - 'scripts/build-dashboard.sh'
+      - '.goreleaser.yaml'
+      - '.github/workflows/owner-gateway-artifact.yml'
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  gateway-artifact:
+    name: Linux x86-64 gateway artifact
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: '1.26.5'
+          cache: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22.24.0'
+      - name: Build dashboard assets
+        run: bash scripts/build-dashboard.sh
+      - name: Build and smoke-test the gateway
+        shell: bash
+        env:
+          CGO_ENABLED: '0'
+          GOOS: linux
+          GOARCH: amd64
+          GOAMD64: v1
+          GOENV: 'off'
+          GOTOOLCHAIN: local
+          GOWORK: 'off'
+        run: |
+          artifact_dir="$RUNNER_TEMP/mcpjungle-linux-amd64"
+          mkdir "$artifact_dir"
+          commit="$(git rev-parse HEAD)"
+          tree="$(git rev-parse 'HEAD^{tree}')"
+          go_version="$(go env GOVERSION)"
+          version="v0.0.0-ci.g$commit"
+          build_flags=(
+            -mod=readonly
+            -trimpath
+            -buildvcs=false
+            "-ldflags=-s -w -X github.com/mcpjungle/mcpjungle/pkg/version.Version=$version"
+          )
+          go build "${build_flags[@]}" -o "$artifact_dir/mcpjungle" ./main.go
+
+          (
+            smoke_dir="$(mktemp -d "$RUNNER_TEMP/mcpjungle-smoke.XXXXXX")"
+            server_pid=
+            cleanup() {
+              status=$?
+              if [[ -n "$server_pid" ]]; then
+                kill -KILL "$server_pid" 2>/dev/null || true
+                wait "$server_pid" 2>/dev/null || true
+              fi
+              if (( status != 0 )) && [[ -f "$smoke_dir/gateway.log" ]]; then
+                cat "$smoke_dir/gateway.log"
+              fi
+              rm -r -- "$smoke_dir"
+            }
+            trap cleanup EXIT
+            trap 'exit 129' HUP
+            trap 'exit 130' INT
+            trap 'exit 143' TERM
+            cd "$smoke_dir"
+            "$artifact_dir/mcpjungle" --version | tee version.txt
+            grep -Fxq "MCPJungle $version" version.txt
+            env -i HOME="$smoke_dir" TMPDIR="$smoke_dir" PATH="$PATH" OTEL_ENABLED=false \
+              "$artifact_dir/mcpjungle" start \
+              --host 127.0.0.1 --port 18780 --sqlite-db-path "$smoke_dir/gateway.db" >gateway.log 2>&1 &
+            server_pid=$!
+            base_url=http://127.0.0.1:18780
+            curl --noproxy '*' -fsS --retry 10 --retry-connrefused --retry-delay 1 --max-time 2 "$base_url/health"
+            curl --noproxy '*' -fsS --max-time 2 "$base_url/" -o dashboard.html
+            grep -Fq '<title>MCPJungle Dashboard</title>' dashboard.html
+            test -s gateway.db
+            kill -TERM "$server_pid"
+            shutdown_deadline=$((SECONDS + 10))
+            while kill -0 "$server_pid" 2>/dev/null; do
+              if (( SECONDS >= shutdown_deadline )); then
+                echo "Gateway shutdown timed out" >&2
+                exit 1
+              fi
+              sleep 0.1
+            done
+            server_status=0
+            wait "$server_pid" || server_status=$?
+            server_pid=
+            (( server_status == 0 )) || exit "$server_status"
+            grep -F 'Server gracefully stopped' gateway.log
+          )
+
+          cd "$artifact_dir"
+          sha256sum mcpjungle > mcpjungle.sha256
+          read -r sha256 _ < mcpjungle.sha256
+          python3 - "$commit" "$tree" "$go_version" "$version" "$sha256" "${build_flags[@]}" > manifest.json <<'PY'
+          import json
+          import sys
+
+          commit, tree, go_version, version, sha256, *build_flags = sys.argv[1:]
+          json.dump({
+              "commit": commit,
+              "tree": tree,
+              "go_version": go_version,
+              "version": version,
+              "build_flags": build_flags,
+              "sha256": sha256,
+          }, sys.stdout, indent=2)
+          print()
+          PY
+      - name: Upload verified gateway
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: mcpjungle-linux-amd64-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/mcpjungle-linux-amd64
+          retention-days: 14
+          if-no-files-found: error

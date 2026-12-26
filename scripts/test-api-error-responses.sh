@@ -310,33 +310,33 @@ if [[ -z "$ADMIN_TOKEN" ]]; then
   exit 1
 fi
 
-# Dashboard must stay hidden in enterprise mode.
+# The enterprise sign-in page is public and dashboard data requires authentication.
 assert_status \
-  "dashboard root is hidden in enterprise mode" \
+  "dashboard root serves the enterprise dashboard" \
   "GET" \
   "/" \
-  "404" \
-  ""
+  "200" \
+  "<title>MCPJungle Dashboard</title>"
 
 assert_status \
-  "dashboard index is hidden in enterprise mode" \
+  "dashboard index serves the enterprise dashboard" \
   "GET" \
   "/index.html" \
-  "404" \
-  ""
+  "200" \
+  "<title>MCPJungle Dashboard</title>"
 
 assert_status \
-  "dashboard overview api is hidden in enterprise mode" \
+  "dashboard overview rejects unauthenticated requests in enterprise mode" \
   "GET" \
   "/api/dashboard/overview" \
-  "404" \
+  "401" \
   ""
 
 assert_status \
-  "dashboard servers api is hidden in enterprise mode" \
+  "dashboard servers reject unauthenticated requests in enterprise mode" \
   "GET" \
   "/api/dashboard/servers" \
-  "404" \
+  "401" \
   ""
 
 # Test cases for API responses
@@ -355,7 +355,7 @@ assert_status \
   "POST" \
   "/api/v0/servers" \
   "400" \
-  "must be a valid http or https url" \
+  "invalid url: expected an HTTP or HTTPS endpoint" \
   "$ADMIN_TOKEN" \
   '{"name":"bad-http-url","transport":"streamable_http","url":"http:///missing-host"}'
 
