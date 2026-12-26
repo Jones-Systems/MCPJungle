@@ -5,25 +5,36 @@ package cmd
 import (
 	"fmt"
 	"os"
-	"path/filepath"
-	"strings"
 	"sync"
-)
 
-type registrationGuard struct{ file *os.File }
+	"github.com/mcpjungle/mcpjungle/internal/db"
+)
 
 // The lock is on the database inode, so symlink and hard-link aliases share a writer gate.
 func acquireRegistrationGuard(dsn, path string) (*registrationGuard, error) {
-	if dsn != "" || path == ":memory:" || strings.HasPrefix(path, "file:") || strings.ContainsAny(path, "?#") {
+	if dsn != "" {
 		return nil, nil
 	}
-	absolute, err := filepath.Abs(path)
+	filename, create, err := db.SQLiteDatabaseFile(path)
+	if err != nil || filename == "" {
+		return nil, err
+	}
+	flags := os.O_RDWR
+	if create {
+		flags |= os.O_CREATE
+	}
+	file, err := os.OpenFile(filename, flags, 0600)
 	if err != nil {
 		return nil, err
 	}
-	file, err := os.OpenFile(absolute, os.O_CREATE|os.O_RDWR, 0600)
+	info, err := file.Stat()
 	if err != nil {
+		_ = file.Close()
 		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		_ = file.Close()
+		return nil, fmt.Errorf("registration database must be a regular file")
 	}
 	if err = lockRegistrationGuard(int(file.Fd())); err != nil {
 		_ = file.Close()
@@ -36,12 +47,14 @@ func (g *registrationGuard) verify(path string) error {
 	if err != nil {
 		return err
 	}
-	active, err := os.Stat(path)
-	if err != nil {
-		return err
-	}
-	if !os.SameFile(held, active) {
-		return fmt.Errorf("registration database identity changed")
+	for _, filename := range []string{path, g.file.Name()} {
+		active, err := os.Stat(filename)
+		if err != nil {
+			return err
+		}
+		if !os.SameFile(held, active) {
+			return fmt.Errorf("registration database identity changed")
+		}
 	}
 	return nil
 }

@@ -118,36 +118,36 @@ func TestRegistrationSessionCleanupCancellationBeforeLockIsNotCloseFailure(t *te
 			m, input, f := registrationSessionCleanupFixture(t)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			queries := 0
-			finalQuery := 2
-			if operation == "deregister" {
-				finalQuery = 3
-			}
+			markedPending := false
 			const callback = "fixture:cancel_before_session_lock"
-			if err := m.db.Callback().Query().After("gorm:query").Register(callback, func(db *gorm.DB) {
+			if err := m.db.Callback().Update().After("gorm:commit_or_rollback_transaction").Register(callback, func(db *gorm.DB) {
 				if db.Statement.Schema != nil && db.Statement.Schema.Name == "RegistrationLifecycle" {
-					queries++
-					// Cancel after the final lifecycle read, while the session lock is unavailable.
-					if queries == finalQuery {
+					updates, _ := db.Statement.Dest.(map[string]any)
+					// Cancel after the pending marker commits, while the session lock is unavailable.
+					if updates["cleanup_pending"] == true && db.Error == nil {
+						markedPending = true
 						cancel()
 					}
 				}
 			}); err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(func() { _ = m.db.Callback().Query().Remove(callback) })
+			t.Cleanup(func() { _ = m.db.Callback().Update().Remove(callback) })
 			m.sessionManager.mu.Lock()
 			err := registrationSessionCleanupCall(m, ctx, input, operation)
 			m.sessionManager.mu.Unlock()
-			if !errors.Is(err, context.Canceled) || queries != finalQuery {
-				t.Fatalf("pre-lock cancellation error = %v, lifecycle queries = %d", err, queries)
+			if !errors.Is(err, context.Canceled) || !markedPending {
+				t.Fatalf("pre-lock cancellation error = %v, pending marker committed = %t", err, markedPending)
 			}
 			if f.closeCalls != 0 || !m.sessionManager.HasSession(input.Name) {
 				t.Fatal("pre-lock cancellation closed or removed the session")
 			}
 			row, err := m.lifecycle(context.Background(), input.Name)
-			if err != nil || row == nil || row.CleanupPending || m.registration.workers[input.Name] != nil {
+			if err != nil || row == nil || !row.Fenced || row.CleanupPending || m.registration.workers[input.Name] != nil {
 				t.Fatalf("pre-lock cancellation retained cleanup failure: row = %+v, error = %v", row, err)
+			}
+			if err := m.DeregisterMcpServerContext(context.Background(), input.Name); err != nil || f.closeCalls != 1 {
+				t.Fatalf("retry could not close the session: close calls = %d, error = %v", f.closeCalls, err)
 			}
 		})
 	}

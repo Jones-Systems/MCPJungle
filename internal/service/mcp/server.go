@@ -118,13 +118,8 @@ func (m *MCPService) registerMcpServer(ctx context.Context, s *model.McpServer, 
 		}
 	}()
 
-	// Serialize the visible row with resolve fences; discovery still uses the request deadline.
-	if err := m.withRegistrationPublication(ctx, s.Name, func() error { return m.db.WithContext(ctx).Create(s).Error }); err != nil {
-		return fmt.Errorf("failed to register mcp server: %w", err)
-	}
-
 	if err = m.registerServerTools(ctx, s, mcpClient); err != nil {
-		return fmt.Errorf("failed to register tools for MCP server %s: %w", s.Name, err)
+		return fmt.Errorf("failed to register MCP server %s and its tools: %w", s.Name, err)
 	}
 
 	// Register prompts (best-effort, don't fail server registration)
