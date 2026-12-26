@@ -17,6 +17,7 @@ import (
 	mcpserver "github.com/mark3labs/mcp-go/server"
 	"github.com/mcpjungle/mcpjungle/internal/model"
 	"github.com/mcpjungle/mcpjungle/internal/telemetry"
+	"github.com/mcpjungle/mcpjungle/pkg/apierrors"
 	"github.com/mcpjungle/mcpjungle/pkg/testhelpers"
 	"github.com/mcpjungle/mcpjungle/pkg/types"
 	"github.com/stretchr/testify/require"
@@ -234,6 +235,50 @@ func TestUpstreamOAuthTokenStore_SaveAndGetToken(t *testing.T) {
 	}
 	if persisted.RefreshToken != "refresh-token" {
 		t.Fatalf("expected refresh token to be updated, got %q", persisted.RefreshToken)
+	}
+}
+
+func TestRuntimeHandlesUnboundLegacyOAuthRows(t *testing.T) {
+	upstream := newMockOAuthUpstream(t)
+	tests := []struct {
+		name         string
+		accessToken  string
+		refreshToken string
+		wantErr      error
+	}{
+		{name: "client metadata only"},
+		{name: "access token only", accessToken: "legacy-access-token", wantErr: apierrors.ErrUpstreamOAuthRequired},
+		{name: "refresh token only", refreshToken: "legacy-refresh-token", wantErr: apierrors.ErrUpstreamOAuthRequired},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			service, setup := newOAuthCapableService(t)
+			server, err := model.NewStreamableHTTPServer(
+				"bearer-upstream", "Bearer upstream", upstream.server.URL+"/mcp",
+				upstream.accessToken, nil, types.SessionModeStateless,
+			)
+			require.NoError(t, err)
+			require.NoError(t, setup.DB.Create(server).Error)
+			require.NoError(t, setup.DB.Create(&model.UpstreamOAuthToken{
+				ServerName:   server.Name,
+				Transport:    server.Transport,
+				ClientID:     "legacy-client",
+				AccessToken:  tt.accessToken,
+				RefreshToken: tt.refreshToken,
+			}).Error)
+
+			credentials, err := service.GetUpstreamOAuthCredentialsForServer(t.Context(), server)
+			require.NoError(t, err)
+			require.Nil(t, credentials)
+
+			session, err := service.getSession(t.Context(), server)
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			t.Cleanup(session.closeIfApplicable)
+		})
 	}
 }
 

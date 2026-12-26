@@ -108,6 +108,10 @@ func upstreamOAuthCredentialsForServer(ctx context.Context, db *gorm.DB, server 
 	// A pre-upgrade attempt could store credentials for a different URL under
 	// this name. Only a verified target and generation can reuse credentials.
 	if record.UpstreamURL == "" || record.ServerID == 0 || record.ServerCreatedAt == nil {
+		// Failed pre-upgrade exchanges could leave only client metadata.
+		if record.AccessToken == "" && record.RefreshToken == "" {
+			return nil, nil
+		}
 		return nil, fmt.Errorf("upstream OAuth credentials for server %q require reauthorization after upgrade. Re-register with mcpjungle register --force: %w",
 			server.Name, apierrors.ErrUpstreamOAuthRequired)
 	}
