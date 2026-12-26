@@ -12,6 +12,16 @@ import type {
   DashboardToolsResponse,
 } from "./types";
 
+export class DashboardAPIError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "DashboardAPIError";
+    this.status = status;
+  }
+}
+
 async function requestJSON<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, {
     ...init,
@@ -30,7 +40,7 @@ async function requestJSON<T>(path: string, init?: RequestInit): Promise<T> {
     } catch {
       // keep the fallback message
     }
-    throw new Error(message);
+    throw new DashboardAPIError(message, response.status);
   }
   if (response.status === 204) {
     return undefined as T;
@@ -52,8 +62,22 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     }),
-  getOAuthSession: (sessionID: string) =>
-    requestJSON<DashboardOAuthSessionResponse>(`/api/dashboard/oauth/session/${encodeURIComponent(sessionID)}`),
+  getOAuthSession: (sessionID: string, signal?: AbortSignal) =>
+    requestJSON<DashboardOAuthSessionResponse>(`/api/dashboard/oauth/session/${encodeURIComponent(sessionID)}`, { signal }),
+  cancelOAuthSession: async (sessionID: string): Promise<DashboardOAuthSessionResponse | undefined> => {
+    try {
+      await requestJSON<void>(`/api/dashboard/oauth/session/${encodeURIComponent(sessionID)}`, { method: "DELETE" });
+    } catch (error) {
+      if (!(error instanceof DashboardAPIError) || error.status !== 409) {
+        throw error;
+      }
+      const result = await api.getOAuthSession(sessionID);
+      if (result.status === "pending") {
+        throw error;
+      }
+      return result;
+    }
+  },
   createToolGroup: (body: DashboardCreateToolGroupInput) =>
     requestJSON("/api/dashboard/tool-groups", {
       method: "POST",
@@ -75,15 +99,15 @@ export const api = {
       body: JSON.stringify({ enabled }),
     }),
   setToolEnabled: (name: string, enabled: boolean) =>
-    requestJSON(`/api/dashboard/tools/${encodeURIComponent(name)}/enabled`, {
+    requestJSON("/api/dashboard/tools/enabled", {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ enabled }),
+      body: JSON.stringify({ name, enabled }),
     }),
   setPromptEnabled: (name: string, enabled: boolean) =>
-    requestJSON(`/api/dashboard/prompts/${encodeURIComponent(name)}/enabled`, {
+    requestJSON("/api/dashboard/prompts/enabled", {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ enabled }),
+      body: JSON.stringify({ name, enabled }),
     }),
 };

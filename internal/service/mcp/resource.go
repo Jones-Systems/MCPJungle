@@ -339,30 +339,3 @@ func (m *MCPService) registerServerResources(ctx context.Context, s *model.McpSe
 		return nil
 	})
 }
-
-// deregisterServerResources deletes all resources that belong to an MCP server from the DB.
-// It also removes the resources from the MCP proxy server.
-func (m *MCPService) deregisterServerResources(s *model.McpServer) error {
-	var resources []model.Resource
-	if err := m.db.Where("server_id = ?", s.ID).Find(&resources).Error; err != nil {
-		return fmt.Errorf("failed to list resources for server %s: %w", s.Name, err)
-	}
-
-	result := m.db.Unscoped().Where("server_id = ?", s.ID).Delete(&model.Resource{})
-	if result.Error != nil {
-		return fmt.Errorf("failed to delete resources for server %s: %w", s.Name, result.Error)
-	}
-
-	resourceURIs := make([]string, len(resources))
-	for i, resource := range resources {
-		resourceURIs[i] = resource.URI
-	}
-
-	if s.Transport == types.TransportSSE {
-		m.sseMcpProxyServer.DeleteResources(resourceURIs...)
-	} else {
-		m.mcpProxyServer.DeleteResources(resourceURIs...)
-	}
-
-	return nil
-}

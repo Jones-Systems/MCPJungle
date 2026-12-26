@@ -17,6 +17,7 @@ import (
 	mcpserver "github.com/mark3labs/mcp-go/server"
 	"github.com/mcpjungle/mcpjungle/internal/model"
 	"github.com/mcpjungle/mcpjungle/internal/telemetry"
+	"github.com/mcpjungle/mcpjungle/pkg/apierrors"
 	"github.com/mcpjungle/mcpjungle/pkg/testhelpers"
 	"github.com/mcpjungle/mcpjungle/pkg/types"
 	"github.com/stretchr/testify/require"
@@ -29,7 +30,7 @@ type mockOAuthUpstream struct {
 	lastRegisterBody map[string]any
 }
 
-func newMockOAuthUpstream(t *testing.T) *mockOAuthUpstream {
+func newMockOAuthUpstream(t *testing.T, middleware ...func(http.Handler) http.Handler) *mockOAuthUpstream {
 	t.Helper()
 
 	upstreamMCP := mcpserver.NewMCPServer("oauth-upstream", "0.1.0")
@@ -111,7 +112,11 @@ func newMockOAuthUpstream(t *testing.T) *mockOAuthUpstream {
 		streamable.ServeHTTP(w, r)
 	}))
 
-	mock.server = httptest.NewServer(mux)
+	var handler http.Handler = mux
+	for _, wrap := range middleware {
+		handler = wrap(handler)
+	}
+	mock.server = httptest.NewServer(handler)
 	t.Cleanup(mock.server.Close)
 	return mock
 }
@@ -185,13 +190,18 @@ func TestUpstreamOAuthTokenStore_SaveAndGetToken(t *testing.T) {
 
 	setup := testhelpers.SetupTestDB(t)
 
+	server := newOAuthHTTPServerModel(t, "https://example.com/mcp")
+	require.NoError(t, setup.DB.Create(server).Error)
 	record := &model.UpstreamOAuthToken{
-		ServerName:   "todoist",
-		Transport:    types.TransportStreamableHTTP,
-		ClientID:     "client-id",
-		ClientSecret: "client-secret",
-		RedirectURI:  "http://127.0.0.1:7777/oauth/callback",
-		Scopes:       scopesToJSON([]string{"mcp.read"}),
+		ServerName:      server.Name,
+		Transport:       server.Transport,
+		ServerID:        server.ID,
+		ServerCreatedAt: &server.CreatedAt,
+		UpstreamURL:     "https://example.com/mcp",
+		ClientID:        "client-id",
+		ClientSecret:    "client-secret",
+		RedirectURI:     "http://127.0.0.1:7777/oauth/callback",
+		Scopes:          scopesToJSON([]string{"mcp.read"}),
 	}
 	testhelpers.AssertNoError(t, setup.DB.Create(record).Error)
 
@@ -199,6 +209,8 @@ func TestUpstreamOAuthTokenStore_SaveAndGetToken(t *testing.T) {
 		db:         setup.DB,
 		serverName: "todoist",
 		transport:  types.TransportStreamableHTTP,
+		tokenID:    record.ID,
+		createdAt:  record.CreatedAt,
 	}
 
 	token := &mcpgotransport.Token{
@@ -223,6 +235,50 @@ func TestUpstreamOAuthTokenStore_SaveAndGetToken(t *testing.T) {
 	}
 	if persisted.RefreshToken != "refresh-token" {
 		t.Fatalf("expected refresh token to be updated, got %q", persisted.RefreshToken)
+	}
+}
+
+func TestRuntimeHandlesUnboundLegacyOAuthRows(t *testing.T) {
+	upstream := newMockOAuthUpstream(t)
+	tests := []struct {
+		name         string
+		accessToken  string
+		refreshToken string
+		wantErr      error
+	}{
+		{name: "client metadata only"},
+		{name: "access token only", accessToken: "legacy-access-token", wantErr: apierrors.ErrUpstreamOAuthRequired},
+		{name: "refresh token only", refreshToken: "legacy-refresh-token", wantErr: apierrors.ErrUpstreamOAuthRequired},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			service, setup := newOAuthCapableService(t)
+			server, err := model.NewStreamableHTTPServer(
+				"bearer-upstream", "Bearer upstream", upstream.server.URL+"/mcp",
+				upstream.accessToken, nil, types.SessionModeStateless,
+			)
+			require.NoError(t, err)
+			require.NoError(t, setup.DB.Create(server).Error)
+			require.NoError(t, setup.DB.Create(&model.UpstreamOAuthToken{
+				ServerName:   server.Name,
+				Transport:    server.Transport,
+				ClientID:     "legacy-client",
+				AccessToken:  tt.accessToken,
+				RefreshToken: tt.refreshToken,
+			}).Error)
+
+			credentials, err := service.GetUpstreamOAuthCredentialsForServer(t.Context(), server)
+			require.NoError(t, err)
+			require.Nil(t, credentials)
+
+			session, err := service.getSession(t.Context(), server)
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			t.Cleanup(session.closeIfApplicable)
+		})
 	}
 }
 

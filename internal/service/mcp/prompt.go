@@ -293,33 +293,3 @@ func (m *MCPService) registerServerPrompts(ctx context.Context, s *model.McpServ
 		return nil
 	})
 }
-
-// deregisterServerPrompts deletes all prompts that belong to an MCP server from the DB.
-// It also removes the prompts from the MCP proxy server.
-func (m *MCPService) deregisterServerPrompts(s *model.McpServer) error {
-	// load all prompts for the server from the DB so we can delete them from the MCP proxy
-	prompts, err := m.ListPromptsByServer(s.Name)
-	if err != nil {
-		return fmt.Errorf("failed to list prompts for server %s: %w", s.Name, err)
-	}
-
-	// now it's safe to delete the server's prompts from the DB
-	result := m.db.Unscoped().Where("server_id = ?", s.ID).Delete(&model.Prompt{})
-	if result.Error != nil {
-		return fmt.Errorf("failed to delete prompts for server %s: %w", s.Name, result.Error)
-	}
-
-	// delete prompts from MCP proxy server
-	promptNames := make([]string, len(prompts))
-	for i, prompt := range prompts {
-		promptNames[i] = prompt.Name
-	}
-
-	if s.Transport == types.TransportSSE {
-		m.sseMcpProxyServer.DeletePrompts(promptNames...)
-	} else {
-		m.mcpProxyServer.DeletePrompts(promptNames...)
-	}
-
-	return nil
-}

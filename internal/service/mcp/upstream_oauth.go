@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"time"
 
@@ -50,26 +51,28 @@ type upstreamOAuthTokenStore struct {
 	db         *gorm.DB
 	serverName string
 	transport  types.McpServerTransport
+	tokenID    uint
+	createdAt  time.Time
 }
 
-// GetToken loads the currently stored upstream OAuth token for a server.
-func (s *upstreamOAuthTokenStore) GetToken(ctx context.Context) (*mcpgotransport.Token, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
+func (s *upstreamOAuthTokenStore) tokens(ctx context.Context) *gorm.DB {
+	return s.db.WithContext(ctx).Model(&model.UpstreamOAuthToken{}).
+		Where("server_name = ? AND transport = ? AND id = ? AND created_at = ?", s.serverName, s.transport, s.tokenID, s.createdAt).
+		Where("server_id <> 0 AND server_created_at IS NOT NULL AND upstream_url <> ''")
+}
 
+// GetToken loads the token for the registered connection's credential generation.
+func (s *upstreamOAuthTokenStore) GetToken(ctx context.Context) (*mcpgotransport.Token, error) {
 	var record model.UpstreamOAuthToken
-	if err := s.db.WithContext(ctx).Where("server_name = ?", s.serverName).First(&record).Error; err != nil {
+	if err := s.tokens(ctx).First(&record).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, mcpgotransport.ErrNoToken
 		}
 		return nil, err
 	}
-
 	if record.AccessToken == "" {
 		return nil, mcpgotransport.ErrNoToken
 	}
-
 	return &mcpgotransport.Token{
 		AccessToken:  record.AccessToken,
 		TokenType:    record.TokenType,
@@ -79,41 +82,73 @@ func (s *upstreamOAuthTokenStore) GetToken(ctx context.Context) (*mcpgotransport
 	}, nil
 }
 
-// SaveToken persists an upstream OAuth token while preserving any previously
-// stored client registration metadata for the same server.
+// SaveToken refreshes the existing credentials. A retired connection cannot
+// recreate its row or write into the replacement's credential generation.
 func (s *upstreamOAuthTokenStore) SaveToken(ctx context.Context, token *mcpgotransport.Token) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-
-	record := &model.UpstreamOAuthToken{
-		ServerName:   s.serverName,
-		Transport:    s.transport,
-		AccessToken:  token.AccessToken,
-		TokenType:    token.TokenType,
-		RefreshToken: token.RefreshToken,
-		Scope:        token.Scope,
-		ExpiresAt:    token.ExpiresAt,
-	}
-
-	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var existing model.UpstreamOAuthToken
-		err := tx.Where("server_name = ?", s.serverName).First(&existing).Error
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return tx.Create(record).Error
-		}
-		if err != nil {
-			return err
-		}
-
-		existing.Transport = s.transport
-		existing.AccessToken = token.AccessToken
-		existing.TokenType = token.TokenType
-		existing.RefreshToken = token.RefreshToken
-		existing.Scope = token.Scope
-		existing.ExpiresAt = token.ExpiresAt
-		return tx.Save(&existing).Error
+	result := s.tokens(ctx).Updates(map[string]any{
+		"access_token": token.AccessToken, "token_type": token.TokenType,
+		"refresh_token": token.RefreshToken, "scope": token.Scope, "expires_at": token.ExpiresAt,
 	})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return mcpgotransport.ErrNoToken
+	}
+	return nil
+}
+
+func upstreamOAuthCredentialsForServer(ctx context.Context, db *gorm.DB, server *model.McpServer) (*model.UpstreamOAuthToken, error) {
+	record, err := getStoredUpstreamOAuthToken(db.WithContext(ctx), server.Name)
+	if errors.Is(err, apierrors.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to load stored OAuth token for server %s: %w", server.Name, err)
+	}
+	// A pre-upgrade attempt could store credentials for a different URL under
+	// this name. Only a verified target and generation can reuse credentials.
+	if record.UpstreamURL == "" || record.ServerID == 0 || record.ServerCreatedAt == nil {
+		// Failed pre-upgrade exchanges could leave only client metadata.
+		if record.AccessToken == "" && record.RefreshToken == "" {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("upstream OAuth credentials for server %q require reauthorization after upgrade. Re-register with mcpjungle register --force: %w",
+			server.Name, apierrors.ErrUpstreamOAuthRequired)
+	}
+	if record.Transport != server.Transport || record.ServerID != server.ID || !record.ServerCreatedAt.Equal(server.CreatedAt) {
+		return nil, nil
+	}
+	target, err := upstreamOAuthURL(server)
+	if err != nil {
+		return nil, err
+	}
+	if record.UpstreamURL != target {
+		return nil, nil
+	}
+	return record, nil
+}
+
+func storedUpstreamOAuthConfig(ctx context.Context, db *gorm.DB, server *model.McpServer) (*mcpgoclient.OAuthConfig, error) {
+	record, err := upstreamOAuthCredentialsForServer(ctx, db, server)
+	if err != nil || record == nil {
+		return nil, err
+	}
+	if record.AccessToken == "" && record.RefreshToken == "" {
+		return nil, nil
+	}
+	scopes, err := scopesFromJSON(record.Scopes)
+	if err != nil {
+		return nil, fmt.Errorf("failed to decode stored OAuth scopes for server %s: %w", server.Name, err)
+	}
+	return &mcpgoclient.OAuthConfig{
+		HTTPClient: upstreamOAuthHTTP,
+		ClientID:   record.ClientID, ClientSecret: record.ClientSecret, RedirectURI: record.RedirectURI,
+		Scopes: scopes, PKCEEnabled: true,
+		TokenStore: &upstreamOAuthTokenStore{
+			db: db, serverName: record.ServerName, transport: record.Transport, tokenID: record.ID, createdAt: record.CreatedAt,
+		},
+	}, nil
 }
 
 // scopesToJSON converts a scope list into the JSON form stored in the DB.
@@ -198,40 +233,10 @@ func prepareOAuthConfig(input *types.RegisterServerInput, tokenStore mcpgotransp
 	}
 }
 
-// persistOAuthTokenMetadata stores gateway-scoped OAuth client metadata for a
-// registered upstream server without clobbering token values.
-func (m *MCPService) persistOAuthTokenMetadata(ctx context.Context, serverName string, transport types.McpServerTransport, redirectURI, clientID, clientSecret string, scopes []string) error {
-	return m.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var record model.UpstreamOAuthToken
-		err := tx.Where("server_name = ?", serverName).First(&record).Error
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			record = model.UpstreamOAuthToken{
-				ServerName:   serverName,
-				Transport:    transport,
-				RedirectURI:  redirectURI,
-				ClientID:     clientID,
-				ClientSecret: clientSecret,
-				Scopes:       scopesToJSON(scopes),
-			}
-			return tx.Create(&record).Error
-		}
-		if err != nil {
-			return err
-		}
-
-		record.Transport = transport
-		record.RedirectURI = redirectURI
-		record.ClientID = clientID
-		record.ClientSecret = clientSecret
-		record.Scopes = scopesToJSON(scopes)
-		return tx.Save(&record).Error
-	})
-}
-
-// bootstrapUpstreamOAuth starts a two-phase registration flow after an
-// unauthenticated upstream registration attempt received an HTTP 401.
-func (m *MCPService) bootstrapUpstreamOAuth(ctx context.Context, input *types.RegisterServerInput, server *model.McpServer, force bool, initiatedBy string) error {
-	if input.OAuthRedirectURI == "" {
+// bootstrapUpstreamOAuth starts provider discovery while the registration worker
+// and database reservation still belong to this request.
+func (m *MCPService) bootstrapUpstreamOAuth(ctx context.Context, input *types.RegisterServerInput, server *model.McpServer, session *model.UpstreamOAuthPendingSession, worker *registrationWorker) error {
+	if input == nil || input.OAuthRedirectURI == "" {
 		return fmt.Errorf(
 			"upstream server requires OAuth authorization, but oauth_redirect_uri was not provided: %w",
 			errors.Join(apierrors.ErrInvalidInput, apierrors.ErrUpstreamOAuthRequired),
@@ -243,97 +248,57 @@ func (m *MCPService) bootstrapUpstreamOAuth(ctx context.Context, input *types.Re
 		return err
 	}
 
-	var (
-		oauthErr     *mcpgoclient.OAuthAuthorizationRequiredError
-		authURL      string
-		clientID     = input.OAuthClientID
-		clientSecret = input.OAuthClientSecret
-	)
-
-	switch server.Transport {
-	case types.TransportStreamableHTTP:
-		conf, err := server.GetStreamableHTTPConfig()
-		if err != nil {
-			return err
-		}
-		opts := upstreamHTTPOptions(server.Name, conf)
-		c, err := mcpgoclient.NewOAuthStreamableHttpClient(conf.URL, prepareOAuthConfig(input, mcpgoclient.NewMemoryTokenStore()), opts...)
-		if err != nil {
-			return fmt.Errorf("failed to create OAuth HTTP client for MCP server: %w", err)
-		}
-		defer c.Close()
-		_, err = initializeHTTPClient(ctx, c, conf.URL, m.mcpServerInitReqTimeoutSec)
-		if err == nil {
-			return m.finalizeMcpServerRegistration(ctx, server)
-		}
-		if !errors.As(err, &oauthErr) {
-			return err
-		}
-	case types.TransportSSE:
-		conf, err := server.GetSSEConfig()
-		if err != nil {
-			return err
-		}
-		c, err := mcpgoclient.NewOAuthSSEClient(conf.URL, prepareOAuthConfig(input, mcpgoclient.NewMemoryTokenStore()), mcpgotransport.WithHTTPClient(upstreamHTTP))
-		if err != nil {
-			return fmt.Errorf("failed to create OAuth SSE client for MCP server: %w", err)
-		}
-		defer c.Close()
-		err = c.Start(ctx)
-		if err == nil {
-			initReq := defaultSSEInitializeRequest()
-			_, err = c.Initialize(ctx, initReq)
-		}
-		if err == nil {
-			return m.finalizeMcpServerRegistration(ctx, server)
-		}
-		if !errors.As(err, &oauthErr) {
-			return err
-		}
-	default:
-		return m.finalizeMcpServerRegistration(ctx, server)
+	// Resume must rebuild the same registration even when the caller supplied
+	// separate input and model values.
+	_, target, err := oauthServerFromInput(input, session)
+	if err != nil {
+		return err
+	}
+	if target != session.UpstreamURL {
+		return conflict("definition_mismatch")
 	}
 
-	oauthHandler := oauthErr.Handler
-	if oauthHandler == nil {
-		return fmt.Errorf("upstream server requires OAuth authorization but no OAuth handler was returned")
+	oauthInput := *input
+	oauthInput.Description = server.Description
+	oauthInput.SessionMode = string(server.SessionMode)
+	tokenStore := mcpgoclient.NewMemoryTokenStore()
+	c, err := m.connectUpstreamOAuth(ctx, server, &oauthInput, tokenStore)
+	if err == nil {
+		return m.finishUpstreamRegistration(ctx, server, session, c, nil, worker)
+	}
+	handler, err := oauthAuthorizationHandler(err)
+	if err != nil {
+		return err
+	}
+
+	if handler.GetClientID() == "" {
+		clientID, clientSecret, err := registerOAuthClientWithoutEmptyScope(ctx, handler, &oauthInput, "mcpjungle-"+server.Name)
+		if err != nil {
+			if errors.Is(err, errUpstreamOAuthDCRUnsupported) {
+				return upstreamOAuthDCRUnsupportedUserError()
+			}
+			return fmt.Errorf("failed to dynamically register OAuth client: %w", err)
+		}
+		oauthInput.OAuthClientID, oauthInput.OAuthClientSecret = clientID, clientSecret
+		c, err := m.connectUpstreamOAuth(ctx, server, &oauthInput, tokenStore)
+		if err == nil {
+			return m.finishUpstreamRegistration(ctx, server, session, c, nil, worker)
+		}
+		handler, err = oauthAuthorizationHandler(err)
+		if err != nil {
+			return fmt.Errorf("failed to rebuild OAuth handler after dynamic client registration: %w", err)
+		}
 	}
 
 	codeVerifier, err := mcpgoclient.GenerateCodeVerifier()
 	if err != nil {
 		return fmt.Errorf("failed to generate PKCE code verifier: %w", err)
 	}
-	codeChallenge := mcpgoclient.GenerateCodeChallenge(codeVerifier)
 	state, err := mcpgoclient.GenerateState()
 	if err != nil {
 		return fmt.Errorf("failed to generate OAuth state: %w", err)
 	}
-
-	if oauthHandler.GetClientID() == "" {
-		clientID, clientSecret, err := registerOAuthClientWithoutEmptyScope(ctx, oauthHandler, input, "mcpjungle-"+server.Name)
-		if err != nil {
-			if errors.Is(err, errUpstreamOAuthDCRUnsupported) {
-				// TODO: Once MCPJungle supports additional OAuth client identification
-				// strategies (for example Client ID Metadata Documents), revisit
-				// this special-case error. At that point this branch may no longer
-				// be needed because the flow should continue with the alternative
-				// strategy instead of failing here.
-				return upstreamOAuthDCRUnsupportedUserError()
-			}
-			return fmt.Errorf("failed to dynamically register OAuth client: %w", err)
-		}
-		input.OAuthClientID = clientID
-		input.OAuthClientSecret = clientSecret
-		oauthHandler, err = m.buildOAuthHandlerForRegisteredClient(ctx, server, input)
-		if err != nil {
-			return fmt.Errorf("failed to rebuild OAuth handler after dynamic client registration: %w", err)
-		}
-	}
-
-	clientID = oauthHandler.GetClientID()
-	clientSecret = oauthHandler.GetClientSecret()
-
-	authURL, err = oauthHandler.GetAuthorizationURL(ctx, state, codeChallenge)
+	authURL, err := handler.GetAuthorizationURL(ctx, state, mcpgoclient.GenerateCodeChallenge(codeVerifier))
 	if err != nil {
 		return fmt.Errorf("failed to build OAuth authorization URL: %w", err)
 	}
@@ -342,102 +307,77 @@ func (m *MCPService) bootstrapUpstreamOAuth(ctx context.Context, input *types.Re
 		return err
 	}
 
-	inputJSON, err := json.Marshal(input)
+	inputJSON, err := json.Marshal(&oauthInput)
 	if err != nil {
 		return fmt.Errorf("failed to serialize server registration input: %w", err)
 	}
-
-	sessionID, err := generateOAuthSessionID()
-	if err != nil {
-		return fmt.Errorf("failed to generate OAuth session ID: %w", err)
+	now := time.Now().UTC()
+	expiresAt := now.Add(upstreamOAuthPendingSessionTTL)
+	updated := oauthAttempt(m.db.WithContext(ctx), session).Where("state = '' AND expires_at > ?", now).
+		Updates(map[string]any{
+			"server_input": datatypes.JSON(inputJSON), "redirect_uri": oauthInput.OAuthRedirectURI,
+			"client_id": handler.GetClientID(), "client_secret": handler.GetClientSecret(),
+			"scopes": scopesToJSON(oauthInput.OAuthScopes), "state": state, "code_verifier": codeVerifier,
+			"expires_at": expiresAt,
+		})
+	if updated.Error != nil {
+		return fmt.Errorf("failed to persist upstream OAuth session: %w", updated.Error)
 	}
-	expiresAt := time.Now().Add(upstreamOAuthPendingSessionTTL)
-
-	if err := m.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Unscoped().Where("server_name = ?", server.Name).Delete(&model.UpstreamOAuthPendingSession{}).Error; err != nil {
-			return err
-		}
-
-		session := &model.UpstreamOAuthPendingSession{
-			SessionID:    sessionID,
-			ServerName:   server.Name,
-			Transport:    server.Transport,
-			ServerInput:  inputJSON,
-			Force:        force,
-			RedirectURI:  input.OAuthRedirectURI,
-			ClientID:     clientID,
-			ClientSecret: clientSecret,
-			Scopes:       scopesToJSON(input.OAuthScopes),
-			State:        state,
-			CodeVerifier: codeVerifier,
-			ExpiresAt:    expiresAt,
-			InitiatedBy:  initiatedBy,
-		}
-		return tx.Create(session).Error
-	}); err != nil {
-		return fmt.Errorf("failed to persist upstream OAuth session: %w", err)
+	if updated.RowsAffected != 1 {
+		return conflict("oauth_session_unavailable")
 	}
 
-	return &UpstreamOAuthAuthorizationPendingError{
-		SessionID:        sessionID,
-		AuthorizationURL: authURL,
-		ExpiresAt:        expiresAt,
-	}
+	return &UpstreamOAuthAuthorizationPendingError{SessionID: session.SessionID, AuthorizationURL: authURL, ExpiresAt: expiresAt}
 }
 
-// buildOAuthHandlerForRegisteredClient recreates an OAuth-capable upstream client
-// after dynamic registration so subsequent authorization URL generation uses the
-// newly issued client credentials.
-func (m *MCPService) buildOAuthHandlerForRegisteredClient(ctx context.Context, server *model.McpServer, input *types.RegisterServerInput) (*mcpgotransport.OAuthHandler, error) {
+func oauthAuthorizationHandler(err error) (*mcpgotransport.OAuthHandler, error) {
+	var cleanup *ConnectionCleanupError
 	var oauthErr *mcpgoclient.OAuthAuthorizationRequiredError
+	if errors.As(err, &cleanup) || !errors.As(err, &oauthErr) {
+		return nil, err
+	}
+	if oauthErr.Handler == nil {
+		return nil, fmt.Errorf("upstream server requires OAuth authorization but returned no OAuth handler")
+	}
+	return oauthErr.Handler, nil
+}
 
+func (m *MCPService) connectUpstreamOAuth(ctx context.Context, server *model.McpServer, input *types.RegisterServerInput, tokenStore mcpgotransport.TokenStore) (*mcpgoclient.Client, error) {
+	config := prepareOAuthConfig(input, tokenStore)
+	var c *mcpgoclient.Client
+	var err error
 	switch server.Transport {
 	case types.TransportStreamableHTTP:
-		conf, err := server.GetStreamableHTTPConfig()
-		if err != nil {
-			return nil, err
+		conf, configErr := server.GetStreamableHTTPConfig()
+		if configErr != nil {
+			return nil, configErr
 		}
-		opts := upstreamHTTPOptions(server.Name, conf)
-		c, err := mcpgoclient.NewOAuthStreamableHttpClient(conf.URL, prepareOAuthConfig(input, mcpgoclient.NewMemoryTokenStore()), opts...)
-		if err != nil {
-			return nil, err
-		}
-		defer c.Close()
-		_, err = initializeHTTPClient(ctx, c, conf.URL, m.mcpServerInitReqTimeoutSec)
-		if !errors.As(err, &oauthErr) {
-			if err == nil {
-				return nil, fmt.Errorf("unexpectedly initialized upstream server while rebuilding OAuth handler")
-			}
-			return nil, err
+		c, err = mcpgoclient.NewOAuthStreamableHttpClient(conf.URL, config, upstreamHTTPOptions(server.Name, conf)...)
+		if err == nil {
+			_, err = initializeHTTPClient(ctx, c, conf.URL, m.mcpServerInitReqTimeoutSec)
 		}
 	case types.TransportSSE:
-		conf, err := server.GetSSEConfig()
-		if err != nil {
-			return nil, err
+		conf, configErr := server.GetSSEConfig()
+		if configErr != nil {
+			return nil, configErr
 		}
-		c, err := mcpgoclient.NewOAuthSSEClient(conf.URL, prepareOAuthConfig(input, mcpgoclient.NewMemoryTokenStore()), mcpgotransport.WithHTTPClient(upstreamHTTP))
-		if err != nil {
-			return nil, err
-		}
-		defer c.Close()
-		err = c.Start(ctx)
+		c, err = mcpgoclient.NewOAuthSSEClient(conf.URL, config, mcpgotransport.WithHTTPClient(upstreamHTTP))
 		if err == nil {
-			_, err = c.Initialize(ctx, defaultSSEInitializeRequest())
-		}
-		if !errors.As(err, &oauthErr) {
+			err = c.Start(ctx)
 			if err == nil {
-				return nil, fmt.Errorf("unexpectedly initialized upstream server while rebuilding OAuth handler")
+				_, err = c.Initialize(ctx, defaultSSEInitializeRequest())
 			}
-			return nil, err
 		}
 	default:
 		return nil, fmt.Errorf("unsupported transport type for OAuth: %s", server.Transport)
 	}
-
-	if oauthErr == nil || oauthErr.Handler == nil {
-		return nil, fmt.Errorf("failed to retrieve OAuth handler")
+	if err != nil && c != nil {
+		if closeErr := c.Close(); closeErr != nil {
+			err = errors.Join(err, &ConnectionCleanupError{Err: closeErr})
+		}
+		return nil, err
 	}
-	return oauthErr.Handler, nil
+	return c, err
 }
 
 // registerOAuthClientWithoutEmptyScope performs dynamic client registration but
@@ -535,187 +475,177 @@ func generateOAuthSessionID() (string, error) {
 	return hex.EncodeToString(buf), nil
 }
 
-// CompleteUpstreamOAuthSession exchanges the callback code for tokens,
-// finalizes upstream registration, and deletes the pending auth session.
-func (m *MCPService) CompleteUpstreamOAuthSession(ctx context.Context, sessionID, code, state string) (*model.McpServer, error) {
+// CompleteUpstreamOAuthSession claims the callback, verifies the candidate
+// credentials with the upstream, and publishes the registration and outcome.
+func (m *MCPService) CompleteUpstreamOAuthSession(ctx context.Context, sessionID, code, state string) (_ *model.McpServer, resultErr error) {
 	if sessionID == "" || code == "" || state == "" {
 		return nil, fmt.Errorf("session_id, code and state are required: %w", apierrors.ErrInvalidInput)
 	}
 
-	var session model.UpstreamOAuthPendingSession
-	if err := m.db.WithContext(ctx).
-		Where("session_id = ?", sessionID).
-		First(&session).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, fmt.Errorf("upstream OAuth session not found: %w", apierrors.ErrNotFound)
-		}
+	now := time.Now()
+	if err := m.sweepUpstreamOAuthSessions(ctx, now); err != nil {
 		return nil, err
 	}
-
-	if time.Now().After(session.ExpiresAt) {
-		return nil, fmt.Errorf("upstream OAuth session expired: %w", apierrors.ErrInvalidInput)
+	match := model.UpstreamOAuthPendingSession{SessionID: sessionID}
+	session, err := pendingOAuthSession(m.db.WithContext(ctx), match)
+	if errors.Is(err, apierrors.ErrNotFound) {
+		result, lookupErr := findOAuthSessionResult(m.db.WithContext(ctx), sessionID, now)
+		if lookupErr == nil && result.Status == OAuthSessionExpired {
+			return nil, errOAuthSessionExpired
+		}
+		if lookupErr != nil && !errors.Is(lookupErr, apierrors.ErrNotFound) {
+			return nil, lookupErr
+		}
+	}
+	if err != nil {
+		return nil, err
 	}
 	if subtle.ConstantTimeCompare([]byte(state), []byte(session.State)) != 1 {
 		return nil, fmt.Errorf("upstream OAuth session state mismatch: %w", apierrors.ErrInvalidInput)
 	}
 
+	now = time.Now().UTC()
+	if !session.ExpiresAt.After(now) {
+		if err := m.expireOAuthSessions(ctx, now, match, 1); err != nil {
+			return nil, err
+		}
+		return nil, errOAuthSessionExpired
+	}
+	// Track the callback before claiming the row. Once the claim succeeds,
+	// cancellation can always find this callback until it releases the name.
+	ctx, cancel := context.WithCancel(ctx)
+	completion := &oauthCompletion{cancel: cancel, done: make(chan struct{})}
+	if _, exists := m.oauthCompletions.LoadOrStore(sessionID, completion); exists {
+		cancel()
+		return nil, conflict("oauth_session_unavailable")
+	}
+	defer func() {
+		cancel()
+		close(completion.done)
+		m.oauthCompletions.Delete(sessionID)
+	}()
+
+	claimedUntil := now.Add(RegistrationDeadline + oauthCleanupTimeout)
+	claimed := oauthAttempt(m.db.WithContext(ctx), session).
+		Where("state = ? AND expires_at > ? AND claimed_until IS NULL", state, now).
+		Update("claimed_until", claimedUntil)
+	if claimed.Error != nil {
+		return nil, claimed.Error
+	}
+	if claimed.RowsAffected != 1 {
+		return nil, conflict("oauth_session_unavailable")
+	}
+	defer func() {
+		if resultErr == nil {
+			return
+		}
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), oauthCleanupTimeout)
+		defer cancel()
+		err := m.db.WithContext(cleanupCtx).Transaction(func(tx *gorm.DB) error {
+			attempt := oauthAttempt(tx, session).Where("state = ? AND claimed_until IS NOT NULL", state)
+			return consumeOAuthSession(tx, attempt, session, OAuthSessionFailed, time.Now())
+		})
+		var unavailable *RegistrationConflict
+		if err != nil && !errors.As(err, &unavailable) {
+			log.Printf("[WARN] failed to record upstream OAuth completion failure: %v", err)
+		}
+	}()
+
 	var input types.RegisterServerInput
 	if err := json.Unmarshal(session.ServerInput, &input); err != nil {
 		return nil, fmt.Errorf("failed to decode stored server registration input: %w", err)
+	}
+	server, target, err := oauthServerFromInput(&input, session)
+	if err != nil {
+		return nil, err
+	}
+	if session.UpstreamURL == "" {
+		// Bind a resumable session written by an older version before any OAuth I/O.
+		updated := oauthAttempt(m.db.WithContext(ctx), session).Where("claimed_until IS NOT NULL").Update("upstream_url", target)
+		if updated.Error != nil {
+			return nil, updated.Error
+		}
+		if updated.RowsAffected != 1 {
+			return nil, conflict("oauth_session_unavailable")
+		}
+		session.UpstreamURL = target
+	} else if target != session.UpstreamURL {
+		return nil, conflict("definition_mismatch")
 	}
 
 	input.OAuthRedirectURI = session.RedirectURI
 	input.OAuthClientID = session.ClientID
 	input.OAuthClientSecret = session.ClientSecret
-	scopes, err := scopesFromJSON(session.Scopes)
+	input.OAuthScopes, err = scopesFromJSON(session.Scopes)
 	if err != nil {
 		return nil, fmt.Errorf("failed to decode stored OAuth scopes: %w", err)
 	}
-	input.OAuthScopes = scopes
 
-	server, err := createServerFromRegisterInput(&input)
+	workerCtx, worker, err := m.beginRegistration(ctx, server.Name, "", false)
 	if err != nil {
 		return nil, err
 	}
-
-	if err := m.persistOAuthTokenMetadata(ctx, server.Name, server.Transport, input.OAuthRedirectURI, input.OAuthClientID, input.OAuthClientSecret, input.OAuthScopes); err != nil {
-		return nil, fmt.Errorf("failed to persist OAuth client metadata: %w", err)
+	defer func() {
+		m.finishRegistration(server.Name, worker, false, resultErr)
+		completion.cleanupErr = worker.cleanupErr
+	}()
+	if err := m.acquireCreateSlot(workerCtx, worker); err != nil {
+		return nil, err
 	}
-
-	if err := m.processOAuthAuthorizationCode(ctx, server, &input, session.CodeVerifier, state, code); err != nil {
+	if _, err := matchingOAuthReplacement(m.db.WithContext(workerCtx), session); err != nil {
 		return nil, err
 	}
 
-	if session.Force {
-		if _, err := m.GetMcpServer(server.Name); err == nil {
-			if err := m.DeregisterMcpServer(server.Name); err != nil {
-				return nil, fmt.Errorf("failed to deregister existing server during OAuth completion: %w", err)
-			}
-		} else if !errors.Is(err, apierrors.ErrNotFound) {
-			return nil, fmt.Errorf("failed to check for existing server during OAuth completion: %w", err)
-		}
-	}
-
-	if err := m.finalizeMcpServerRegistration(ctx, server); err != nil {
+	// Only this claimed attempt can see or refresh these tokens until commit.
+	tokens := mcpgoclient.NewMemoryTokenStore()
+	if err := m.processOAuthAuthorizationCode(workerCtx, server, &input, tokens, session.CodeVerifier, state, code); err != nil {
+		setOAuthCleanupError(worker, err)
 		return nil, err
 	}
-
-	if err := m.db.WithContext(ctx).Unscoped().Delete(&session).Error; err != nil {
-		return nil, fmt.Errorf("failed to delete completed upstream OAuth session: %w", err)
+	c, err := m.connectUpstreamOAuth(workerCtx, server, &input, tokens)
+	if err != nil {
+		setOAuthCleanupError(worker, err)
+		return nil, err
 	}
-
+	if err := m.finishUpstreamRegistration(workerCtx, server, session, c, tokens, worker); err != nil {
+		return nil, err
+	}
 	return server, nil
 }
 
-// GetPendingUpstreamOAuthSession loads a pending upstream OAuth session by session ID.
-func (m *MCPService) GetPendingUpstreamOAuthSession(ctx context.Context, sessionID string) (*model.UpstreamOAuthPendingSession, error) {
-	if sessionID == "" {
-		return nil, fmt.Errorf("session_id is required: %w", apierrors.ErrInvalidInput)
-	}
-
-	var session model.UpstreamOAuthPendingSession
-	if err := m.db.WithContext(ctx).Where("session_id = ?", sessionID).First(&session).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, fmt.Errorf("upstream OAuth session not found: %w", apierrors.ErrNotFound)
-		}
-		return nil, err
-	}
-	return &session, nil
-}
-
-// GetPendingUpstreamOAuthSessionByState loads a pending upstream OAuth session by OAuth state.
-func (m *MCPService) GetPendingUpstreamOAuthSessionByState(ctx context.Context, state string) (*model.UpstreamOAuthPendingSession, error) {
-	if state == "" {
-		return nil, fmt.Errorf("state is required: %w", apierrors.ErrInvalidInput)
-	}
-
-	var session model.UpstreamOAuthPendingSession
-	if err := m.db.WithContext(ctx).Where("state = ?", state).First(&session).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, fmt.Errorf("upstream OAuth session not found: %w", apierrors.ErrNotFound)
-		}
-		return nil, err
-	}
-	return &session, nil
-}
-
-// DeletePendingUpstreamOAuthSession removes a pending upstream OAuth session by session ID.
-func (m *MCPService) DeletePendingUpstreamOAuthSession(ctx context.Context, sessionID string) error {
-	session, err := m.GetPendingUpstreamOAuthSession(ctx, sessionID)
+func oauthServerFromInput(input *types.RegisterServerInput, session *model.UpstreamOAuthPendingSession) (*model.McpServer, string, error) {
+	server, err := createServerFromRegisterInput(input)
 	if err != nil {
-		return err
+		return nil, "", err
 	}
-	if err := m.db.WithContext(ctx).Unscoped().Delete(session).Error; err != nil {
-		return fmt.Errorf("failed to delete upstream OAuth session: %w", err)
+	if server.Name != session.ServerName || server.Transport != session.Transport {
+		return nil, "", conflict("definition_mismatch")
 	}
-	return nil
+	if err := validateServerName(server.Name); err != nil {
+		return nil, "", err
+	}
+	target, err := upstreamOAuthURL(server)
+	return server, target, err
 }
 
-// processOAuthAuthorizationCode recreates the upstream OAuth handler and uses it
-// to exchange the callback code for stored upstream tokens.
-func (m *MCPService) processOAuthAuthorizationCode(ctx context.Context, server *model.McpServer, input *types.RegisterServerInput, codeVerifier, state, code string) error {
-	tokenStore := &upstreamOAuthTokenStore{
-		db:         m.db,
-		serverName: server.Name,
-		transport:  server.Transport,
+// processOAuthAuthorizationCode exchanges the callback code using the same
+// attempt-local store that the verification connection will read.
+func (m *MCPService) processOAuthAuthorizationCode(ctx context.Context, server *model.McpServer, input *types.RegisterServerInput, tokens mcpgotransport.TokenStore, codeVerifier, state, code string) error {
+	c, err := m.connectUpstreamOAuth(ctx, server, input, tokens)
+	if err == nil {
+		if closeErr := c.Close(); closeErr != nil {
+			return &ConnectionCleanupError{Err: closeErr}
+		}
+		return fmt.Errorf("unexpectedly initialized upstream server before OAuth token exchange")
 	}
-
-	var oauthErr *mcpgoclient.OAuthAuthorizationRequiredError
-
-	switch server.Transport {
-	case types.TransportStreamableHTTP:
-		conf, err := server.GetStreamableHTTPConfig()
-		if err != nil {
-			return err
-		}
-		opts := upstreamHTTPOptions(server.Name, conf)
-		c, err := mcpgoclient.NewOAuthStreamableHttpClient(conf.URL, prepareOAuthConfig(input, tokenStore), opts...)
-		if err != nil {
-			return fmt.Errorf("failed to create OAuth HTTP client for token exchange: %w", err)
-		}
-		defer c.Close()
-		_, err = c.Initialize(ctx, defaultHTTPInitializeRequest(conf.URL))
-		if !errors.As(err, &oauthErr) {
-			if err == nil {
-				return fmt.Errorf("unexpectedly initialized upstream server before OAuth token exchange")
-			}
-			return fmt.Errorf("failed to prepare OAuth HTTP handler: %w", err)
-		}
-	case types.TransportSSE:
-		conf, err := server.GetSSEConfig()
-		if err != nil {
-			return err
-		}
-		c, err := mcpgoclient.NewOAuthSSEClient(conf.URL, prepareOAuthConfig(input, tokenStore), mcpgotransport.WithHTTPClient(upstreamHTTP))
-		if err != nil {
-			return fmt.Errorf("failed to create OAuth SSE client for token exchange: %w", err)
-		}
-		defer c.Close()
-		err = c.Start(ctx)
-		if !errors.As(err, &oauthErr) {
-			if err == nil {
-				_, err = c.Initialize(ctx, defaultSSEInitializeRequest())
-			}
-			if !errors.As(err, &oauthErr) {
-				if err == nil {
-					return fmt.Errorf("unexpectedly initialized upstream server before OAuth token exchange")
-				}
-				return fmt.Errorf("failed to prepare OAuth SSE handler: %w", err)
-			}
-		}
-	default:
-		return fmt.Errorf("OAuth completion is only supported for HTTP and SSE MCP servers: %w", apierrors.ErrInvalidInput)
+	handler, err := oauthAuthorizationHandler(err)
+	if err != nil {
+		return fmt.Errorf("failed to prepare upstream OAuth handler: %w", err)
 	}
-
-	if oauthErr == nil || oauthErr.Handler == nil {
-		return fmt.Errorf("failed to retrieve OAuth handler for upstream server")
-	}
-
-	oauthErr.Handler.SetExpectedState(state)
-	if err := oauthErr.Handler.ProcessAuthorizationResponse(ctx, code, state, codeVerifier); err != nil {
+	handler.SetExpectedState(state)
+	if err := handler.ProcessAuthorizationResponse(ctx, code, state, codeVerifier); err != nil {
 		return fmt.Errorf("failed to exchange OAuth authorization code for token: %w", err)
 	}
-
 	return nil
 }
 
@@ -723,6 +653,16 @@ func (m *MCPService) processOAuthAuthorizationCode(ctx context.Context, server *
 // metadata and tokens for a registered upstream MCP server.
 func (m *MCPService) GetUpstreamOAuthToken(serverName string) (*model.UpstreamOAuthToken, error) {
 	return getStoredUpstreamOAuthToken(m.db, serverName)
+}
+
+// GetUpstreamOAuthCredentialsForServer matches exported client metadata to the
+// same registration snapshot that supplied the upstream configuration.
+func (m *MCPService) GetUpstreamOAuthCredentialsForServer(ctx context.Context, server *model.McpServer) (*model.UpstreamOAuthToken, error) {
+	record, err := upstreamOAuthCredentialsForServer(ctx, m.db, server)
+	if errors.Is(err, apierrors.ErrUpstreamOAuthRequired) {
+		return nil, nil
+	}
+	return record, err
 }
 
 // getStoredUpstreamOAuthToken loads the stored upstream OAuth token record for a server.

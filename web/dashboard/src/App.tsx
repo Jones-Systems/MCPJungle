@@ -1,11 +1,13 @@
 import { Fragment, useEffect, useMemo, useState } from "react";
 import logoUrl from "@repo-assets/logo.png";
 import { api } from "@/lib/api";
+import { createOAuthCancellation } from "@/lib/register-oauth";
 import type {
   AppSection,
   DashboardCreateToolGroupInput,
   DashboardDiagnosticsResponse,
   DashboardOAuthAuthorizationRequired,
+  DashboardOAuthSessionResponse,
   DashboardOverviewResponse,
   DashboardPrompt,
   DashboardPromptsResponse,
@@ -473,10 +475,12 @@ export default function App() {
   const [registerForm, setRegisterForm] = useState<RegisterServerFormState>(createInitialRegisterForm());
   const [registerError, setRegisterError] = useState("");
   const [registerOAuth, setRegisterOAuth] = useState<RegisterOAuthState | null>(null);
+  const [cancelOAuthAttempt] = useState(() => createOAuthCancellation(api.cancelOAuthSession));
   const [toolGroupOpen, setToolGroupOpen] = useState(false);
   const [toolGroupForm, setToolGroupForm] = useState<ToolGroupFormState>(createInitialToolGroupForm());
   const [toolGroupError, setToolGroupError] = useState("");
   const [busyKeys, setBusyKeys] = useState<Record<string, boolean>>({});
+  const cancellingOAuth = Boolean(busyKeys["cancel-oauth"]);
 
   async function loadDashboardData(silent = false) {
     if (!silent) {
@@ -664,9 +668,32 @@ export default function App() {
     setRegisterForm(createInitialRegisterForm());
   }
 
-  function resetRegisterOAuthStep(message = "") {
-    setRegisterOAuth(null);
-    setRegisterError(message);
+  function requestOAuthCancellation(onCancelled: () => void) {
+    if (!registerOAuth) {
+      return;
+    }
+    const sessionID = registerOAuth.authorization.session_id;
+    void cancelOAuthAttempt(sessionID, {
+      onBusyChange: (busy) => setBusy("cancel-oauth", busy),
+      onCancelled,
+      onTerminalStatus: handleOAuthSessionResult,
+      onError: (message) => {
+        setRegisterOAuth((current) =>
+          current?.authorization.session_id === sessionID ? { ...current, error: message } : current,
+        );
+      },
+    });
+  }
+
+  function dismissRegisterModal() {
+    if (isBusy("register-server")) {
+      return;
+    }
+    if (registerOAuth) {
+      requestOAuthCancellation(closeRegisterModal);
+      return;
+    }
+    closeRegisterModal();
   }
 
   function openToolGroupModal() {
@@ -748,72 +775,74 @@ export default function App() {
     );
   }
 
-  useEffect(() => {
-    if (!registerOAuth?.hasOpenedBrowser) {
+  async function handleOAuthSessionResult(response: DashboardOAuthSessionResponse, signal?: AbortSignal) {
+    if (response.status === "completed") {
+      await loadDashboardData(true);
+      if (signal?.aborted) {
+        return;
+      }
+      setFeedback({
+        tone: "success",
+        message: `Server ${response.server_name ?? registerForm.name.trim()} registered.`,
+      });
+      closeRegisterModal();
       return;
     }
 
-    let cancelled = false
-    const sessionID = registerOAuth.authorization.session_id
+    setRegisterOAuth((current) =>
+      current?.authorization.session_id === response.session_id
+        ? {
+            ...current,
+            hasOpenedBrowser: false,
+            error: response.error || "OAuth authorization could not be completed. Start registration again.",
+          }
+        : current,
+    );
+  }
+
+  useEffect(() => {
+    if (!registerOAuth?.hasOpenedBrowser || cancellingOAuth) {
+      return;
+    }
+
+    const controller = new AbortController();
+    let timer: number | undefined;
+    const sessionID = registerOAuth.authorization.session_id;
 
     async function pollOAuthSession() {
       try {
-        const response = await api.getOAuthSession(sessionID)
-        if (cancelled) {
-          return
+        const response = await api.getOAuthSession(sessionID, controller.signal);
+        if (controller.signal.aborted) {
+          return;
         }
         if (response.status === "pending") {
-          return
+          timer = window.setTimeout(() => void pollOAuthSession(), 2000);
+          return;
         }
-        if (response.status === "completed") {
-          await loadDashboardData(true)
-          if (cancelled) {
-            return
-          }
-          setFeedback({
-            tone: "success",
-            message: `Server ${response.server_name ?? registerForm.name.trim()} registered.`,
-          })
-          closeRegisterModal()
-          return
-        }
-
-        setRegisterOAuth((current) =>
-          current
-            ? {
-                ...current,
-                hasOpenedBrowser: false,
-                error: response.error || "OAuth authorization could not be completed. Start registration again.",
-              }
-            : current,
-        )
+        await handleOAuthSessionResult(response, controller.signal);
       } catch (error) {
-        if (cancelled) {
-          return
+        if (controller.signal.aborted) {
+          return;
         }
-        const message = error instanceof Error ? error.message : "Failed to check OAuth authorization state."
+        const message = error instanceof Error ? error.message : "Failed to check OAuth authorization state.";
         setRegisterOAuth((current) =>
-          current
+          current?.authorization.session_id === sessionID
             ? {
                 ...current,
                 hasOpenedBrowser: false,
                 error: message,
               }
             : current,
-        )
+        );
       }
     }
 
-    void pollOAuthSession()
-    const timer = window.setInterval(() => {
-      void pollOAuthSession()
-    }, 2000)
-
+    void pollOAuthSession();
     return () => {
-      cancelled = true
-      window.clearInterval(timer)
+      controller.abort();
+      window.clearTimeout(timer);
     }
-  }, [registerOAuth?.authorization.session_id, registerOAuth?.hasOpenedBrowser])
+  }, [registerOAuth?.authorization.session_id, registerOAuth?.hasOpenedBrowser, cancellingOAuth]);
 
   async function toggleServerEnabled(server: DashboardServer) {
     const nextEnabled = !server.enabled;
@@ -1934,14 +1963,19 @@ export default function App() {
         ) : null}
 
         {registerOpen ? (
-          <div className="modal-backdrop" onClick={closeRegisterModal} role="presentation">
+          <div className="modal-backdrop" onClick={dismissRegisterModal} role="presentation">
             <section className="modal-panel" onClick={(event) => event.stopPropagation()}>
               <div className="modal-header">
                 <div>
                   <p className="panel-label">Add server</p>
                   <h2>{registerOAuth ? "Complete OAuth authorization" : "Register an MCP server"}</h2>
                 </div>
-                <button className="secondary-action" onClick={closeRegisterModal} type="button">
+                <button
+                  className="secondary-action"
+                  disabled={isBusy("register-server") || cancellingOAuth}
+                  onClick={dismissRegisterModal}
+                  type="button"
+                >
                   Close
                 </button>
               </div>
@@ -1967,7 +2001,7 @@ export default function App() {
                       </p>
                     ) : null}
                   </div>
-                  {registerOAuth.error ? <p className="form-error">{registerOAuth.error}</p> : null}
+                  {registerOAuth.error ? <p className="form-error" role="alert">{registerOAuth.error}</p> : null}
                 </div>
               ) : (
                 <>
@@ -2176,18 +2210,24 @@ export default function App() {
                   <>
                     <button
                       className="secondary-action"
-                      onClick={() => resetRegisterOAuthStep("Start registration again to retry OAuth.")}
+                      disabled={cancellingOAuth}
+                      onClick={() => requestOAuthCancellation(() => setRegisterOAuth(null))}
                       type="button"
                     >
-                      Start over
+                      {cancellingOAuth ? "Cancelling..." : "Start over"}
                     </button>
-                    <button className="primary-action" onClick={startRegisterOAuth} type="button">
+                    <button className="primary-action" disabled={cancellingOAuth} onClick={startRegisterOAuth} type="button">
                       {registerOAuth.hasOpenedBrowser ? "Open OAuth again" : "Continue OAuth"}
                     </button>
                   </>
                 ) : (
                   <>
-                    <button className="secondary-action" onClick={closeRegisterModal} type="button">
+                    <button
+                      className="secondary-action"
+                      disabled={isBusy("register-server")}
+                      onClick={dismissRegisterModal}
+                      type="button"
+                    >
                       Cancel
                     </button>
                     <button
