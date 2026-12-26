@@ -454,8 +454,20 @@ func runStartServer(cmd *cobra.Command, args []string) error {
 			_ = guard.close()
 		}
 	}()
-	dbConn, err := db.NewDBConnection(dsn, sqlitePath)
+	dbConn, err := openRegistrationDatabase(dsn, sqlitePath, guard)
 	if err != nil {
+		return err
+	}
+	sqlDB, err := dbConn.DB()
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if releaseGuard {
+			_ = sqlDB.Close()
+		}
+	}()
+	if err := verifyRegistrationDatabase(guard, dbConn); err != nil {
 		return err
 	}
 	// Migrations should ideally be decoupled from both the server and the startup phase
@@ -465,10 +477,8 @@ func runStartServer(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to run migrations: %v", err)
 	}
 
-	if guard != nil {
-		if err := guard.verify(sqlitePath); err != nil {
-			return err
-		}
+	if err := verifyRegistrationDatabase(guard, dbConn); err != nil {
+		return err
 	}
 	bindPort := getBindPort()
 	bindAddr := net.JoinHostPort(getBindHost(cmd), bindPort)
@@ -499,13 +509,13 @@ func runStartServer(cmd *cobra.Command, args []string) error {
 	})
 
 	mcpServiceConfig := &mcp.ServiceConfig{
-		DB:                       dbConn,
-		RegistrationSingleWriter: guard != nil,
-		McpProxyServer:           mcpProxyServer,
-		SseMcpProxyServer:        sseMcpProxyServer,
-		Metrics:                  mcpMetrics,
-		McpServerInitReqTimeout:  timeout,
-		SessionManager:           sessionManager,
+		DB:                         dbConn,
+		RegistrationWriterVerifier: registrationDatabaseVerifier(guard, dbConn),
+		McpProxyServer:             mcpProxyServer,
+		SseMcpProxyServer:          sseMcpProxyServer,
+		Metrics:                    mcpMetrics,
+		McpServerInitReqTimeout:    timeout,
+		SessionManager:             sessionManager,
 	}
 	mcpService, err := mcp.NewMCPService(mcpServiceConfig)
 	if err != nil {

@@ -51,7 +51,7 @@ func registrationService(t *testing.T) (*MCPService, *gorm.DB) {
 }
 func registrationServiceForDB(t *testing.T, db *gorm.DB) *MCPService {
 	t.Helper()
-	s, err := NewMCPService(&ServiceConfig{DB: db, RegistrationSingleWriter: true, McpProxyServer: server.NewMCPServer("fixture", "1", server.WithToolCapabilities(false), server.WithToolFilter(ProxyToolFilter)), SseMcpProxyServer: server.NewMCPServer("sse", "1"), Metrics: telemetry.NewNoopCustomMetrics(), McpServerInitReqTimeout: 2, SessionManager: NewSessionManager(&SessionManagerConfig{DB: db, IdleTimeoutSec: 0, InitReqTimeoutSec: 2})})
+	s, err := NewMCPService(&ServiceConfig{DB: db, RegistrationWriterVerifier: func(context.Context) error { return nil }, McpProxyServer: server.NewMCPServer("fixture", "1", server.WithToolCapabilities(false), server.WithToolFilter(ProxyToolFilter)), SseMcpProxyServer: server.NewMCPServer("sse", "1"), Metrics: telemetry.NewNoopCustomMetrics(), McpServerInitReqTimeout: 2, SessionManager: NewSessionManager(&SessionManagerConfig{DB: db, IdleTimeoutSec: 0, InitReqTimeoutSec: 2})})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"context"
 	"path/filepath"
 	"testing"
 
@@ -27,7 +28,8 @@ func TestRegistrationCapabilityRequiresMigratedGuardedStorage(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer sql.Close()
-	config := &ServiceConfig{DB: conn, RegistrationSingleWriter: true}
+	verifyWriter := func(context.Context) error { return nil }
+	config := &ServiceConfig{DB: conn, RegistrationWriterVerifier: verifyWriter}
 	unmigrated := &MCPService{db: conn, registration: newRegistrationCoordinator(config)}
 	if unmigrated.RegistrationContractAvailable() {
 		t.Fatal("unmigrated storage advertised registration contract")
@@ -35,12 +37,12 @@ func TestRegistrationCapabilityRequiresMigratedGuardedStorage(t *testing.T) {
 	if err := migrations.Migrate(conn); err != nil {
 		t.Fatal(err)
 	}
-	config.RegistrationSingleWriter = false
+	config.RegistrationWriterVerifier = nil
 	unguarded := &MCPService{db: conn, registration: newRegistrationCoordinator(config)}
 	if unguarded.RegistrationContractAvailable() {
 		t.Fatal("unguarded storage advertised registration contract")
 	}
-	config.RegistrationSingleWriter = true
+	config.RegistrationWriterVerifier = verifyWriter
 	guarded := &MCPService{db: conn, registration: newRegistrationCoordinator(config)}
 	if !guarded.RegistrationContractAvailable() {
 		t.Fatal("supported migrated guarded file storage declined registration contract")

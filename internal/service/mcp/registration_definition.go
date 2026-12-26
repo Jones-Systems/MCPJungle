@@ -2,11 +2,13 @@ package mcp
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/mcpjungle/mcpjungle/pkg/apierrors"
@@ -193,6 +195,18 @@ func NormalizeRegistration(input *types.RegisterServerInput) (string, error) {
 	}{input.Name, input.Transport, input.Command, args, env, string(mode), input.Description}
 	data, err := json.Marshal(canonical)
 	return string(data), err
+}
+
+func registrationDefinitionFingerprint(definition string) string {
+	// Legacy canonical definitions are JSON objects. Keep empty definitions and versioned digests as stored.
+	if !strings.HasPrefix(strings.TrimSpace(definition), "{") {
+		return definition
+	}
+	return fmt.Sprintf("sha256:v1:%x", sha256.Sum256([]byte(definition)))
+}
+
+func registrationDefinitionsEqual(stored, definition string) bool {
+	return registrationDefinitionFingerprint(stored) == registrationDefinitionFingerprint(definition)
 }
 
 func validateRegistrationUnicode(data []byte) error {
