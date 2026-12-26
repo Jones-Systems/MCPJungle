@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -187,6 +188,7 @@ func createServerFromRegisterInput(input *types.RegisterServerInput) (*model.Mcp
 // upstream authorization bootstrap and later token-backed runtime calls.
 func prepareOAuthConfig(input *types.RegisterServerInput, tokenStore mcpgotransport.TokenStore) mcpgoclient.OAuthConfig {
 	return mcpgoclient.OAuthConfig{
+		HTTPClient:   upstreamOAuthHTTP,
 		ClientID:     input.OAuthClientID,
 		ClientSecret: input.OAuthClientSecret,
 		RedirectURI:  input.OAuthRedirectURI,
@@ -236,6 +238,10 @@ func (m *MCPService) bootstrapUpstreamOAuth(ctx context.Context, input *types.Re
 		)
 	}
 
+	if err := validateURL(input.OAuthRedirectURI); err != nil {
+		return err
+	}
+
 	var (
 		oauthErr     *mcpgoclient.OAuthAuthorizationRequiredError
 		authURL      string
@@ -249,7 +255,7 @@ func (m *MCPService) bootstrapUpstreamOAuth(ctx context.Context, input *types.Re
 		if err != nil {
 			return err
 		}
-		opts := prepareSHTTPClientOptions(server.Name, conf)
+		opts := upstreamHTTPOptions(server.Name, conf)
 		c, err := mcpgoclient.NewOAuthStreamableHttpClient(conf.URL, prepareOAuthConfig(input, mcpgoclient.NewMemoryTokenStore()), opts...)
 		if err != nil {
 			return fmt.Errorf("failed to create OAuth HTTP client for MCP server: %w", err)
@@ -267,7 +273,7 @@ func (m *MCPService) bootstrapUpstreamOAuth(ctx context.Context, input *types.Re
 		if err != nil {
 			return err
 		}
-		c, err := mcpgoclient.NewOAuthSSEClient(conf.URL, prepareOAuthConfig(input, mcpgoclient.NewMemoryTokenStore()))
+		c, err := mcpgoclient.NewOAuthSSEClient(conf.URL, prepareOAuthConfig(input, mcpgoclient.NewMemoryTokenStore()), mcpgotransport.WithHTTPClient(upstreamHTTP))
 		if err != nil {
 			return fmt.Errorf("failed to create OAuth SSE client for MCP server: %w", err)
 		}
@@ -331,6 +337,10 @@ func (m *MCPService) bootstrapUpstreamOAuth(ctx context.Context, input *types.Re
 		return fmt.Errorf("failed to build OAuth authorization URL: %w", err)
 	}
 
+	if err := validateURL(authURL); err != nil {
+		return err
+	}
+
 	inputJSON, err := json.Marshal(input)
 	if err != nil {
 		return fmt.Errorf("failed to serialize server registration input: %w", err)
@@ -386,7 +396,7 @@ func (m *MCPService) buildOAuthHandlerForRegisteredClient(ctx context.Context, s
 		if err != nil {
 			return nil, err
 		}
-		opts := prepareSHTTPClientOptions(server.Name, conf)
+		opts := upstreamHTTPOptions(server.Name, conf)
 		c, err := mcpgoclient.NewOAuthStreamableHttpClient(conf.URL, prepareOAuthConfig(input, mcpgoclient.NewMemoryTokenStore()), opts...)
 		if err != nil {
 			return nil, err
@@ -404,7 +414,7 @@ func (m *MCPService) buildOAuthHandlerForRegisteredClient(ctx context.Context, s
 		if err != nil {
 			return nil, err
 		}
-		c, err := mcpgoclient.NewOAuthSSEClient(conf.URL, prepareOAuthConfig(input, mcpgoclient.NewMemoryTokenStore()))
+		c, err := mcpgoclient.NewOAuthSSEClient(conf.URL, prepareOAuthConfig(input, mcpgoclient.NewMemoryTokenStore()), mcpgotransport.WithHTTPClient(upstreamHTTP))
 		if err != nil {
 			return nil, err
 		}
@@ -470,7 +480,7 @@ func registerOAuthClientWithoutEmptyScope(
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := upstreamOAuthHTTP.Do(req)
 	if err != nil {
 		return "", "", fmt.Errorf("failed to send registration request: %w", err)
 	}
@@ -544,7 +554,7 @@ func (m *MCPService) CompleteUpstreamOAuthSession(ctx context.Context, sessionID
 	if time.Now().After(session.ExpiresAt) {
 		return nil, fmt.Errorf("upstream OAuth session expired: %w", apierrors.ErrInvalidInput)
 	}
-	if state != session.State {
+	if subtle.ConstantTimeCompare([]byte(state), []byte(session.State)) != 1 {
 		return nil, fmt.Errorf("upstream OAuth session state mismatch: %w", apierrors.ErrInvalidInput)
 	}
 
@@ -657,7 +667,7 @@ func (m *MCPService) processOAuthAuthorizationCode(ctx context.Context, server *
 		if err != nil {
 			return err
 		}
-		opts := prepareSHTTPClientOptions(server.Name, conf)
+		opts := upstreamHTTPOptions(server.Name, conf)
 		c, err := mcpgoclient.NewOAuthStreamableHttpClient(conf.URL, prepareOAuthConfig(input, tokenStore), opts...)
 		if err != nil {
 			return fmt.Errorf("failed to create OAuth HTTP client for token exchange: %w", err)
@@ -675,7 +685,7 @@ func (m *MCPService) processOAuthAuthorizationCode(ctx context.Context, server *
 		if err != nil {
 			return err
 		}
-		c, err := mcpgoclient.NewOAuthSSEClient(conf.URL, prepareOAuthConfig(input, tokenStore))
+		c, err := mcpgoclient.NewOAuthSSEClient(conf.URL, prepareOAuthConfig(input, tokenStore), mcpgotransport.WithHTTPClient(upstreamHTTP))
 		if err != nil {
 			return fmt.Errorf("failed to create OAuth SSE client for token exchange: %w", err)
 		}

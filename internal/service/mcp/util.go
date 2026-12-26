@@ -101,20 +101,6 @@ func mergeServerResourceNames(s, r string) string {
 	return s + serverResourceNameSep + r
 }
 
-// validateURL checks that rawURL is a well-formed http or https URL.
-func validateURL(rawURL string) error {
-	u, err := url.Parse(rawURL)
-	if err != nil || u.Host == "" {
-		return fmt.Errorf("invalid url: '%s' must be a valid http or https url: %w", rawURL, apierrors.ErrInvalidInput)
-	}
-	switch strings.ToLower(u.Scheme) {
-	case "http", "https":
-		return nil
-	default:
-		return fmt.Errorf("invalid url: '%s' must be a valid http or https url: %w", rawURL, apierrors.ErrInvalidInput)
-	}
-}
-
 // isLoopbackURL returns true if rawURL resolves to a loopback address.
 // It assumes that rawURL is a valid URL.
 func isLoopbackURL(rawURL string) bool {
@@ -253,6 +239,10 @@ func prepareSHTTPClientOptions(serverName string, conf *model.StreamableHTTPConf
 	return opts
 }
 
+func upstreamHTTPOptions(name string, conf *model.StreamableHTTPConfig) []transport.StreamableHTTPCOption {
+	return append(prepareSHTTPClientOptions(name, conf), transport.WithHTTPBasicClient(upstreamHTTP))
+}
+
 // defaultHTTPInitializeRequest builds the standard initialize payload used when
 // MCPJungle connects to an upstream streamable HTTP server.
 func defaultHTTPInitializeRequest(url string) mcp.InitializeRequest {
@@ -289,7 +279,7 @@ func createHTTPMcpServerConn(
 		return nil, fmt.Errorf("failed to get streamable HTTP config for MCP server %s: %w", s.Name, err)
 	}
 
-	opts := prepareSHTTPClientOptions(s.Name, conf)
+	opts := upstreamHTTPOptions(s.Name, conf)
 
 	var c *client.Client
 
@@ -303,6 +293,7 @@ func createHTTPMcpServerConn(
 					return nil, fmt.Errorf("failed to decode stored OAuth scopes for server %s: %w", s.Name, err)
 				}
 				oauthConfig := client.OAuthConfig{
+					HTTPClient:   upstreamOAuthHTTP,
 					ClientID:     tokenModel.ClientID,
 					ClientSecret: tokenModel.ClientSecret,
 					RedirectURI:  tokenModel.RedirectURI,
@@ -389,6 +380,28 @@ func captureStdioServerStderr(name string, c *client.Client) {
 	}()
 }
 
+// Keep the result non-nil even when empty. A nil Cmd.Env inherits the whole environment.
+func stdioEnvironment(ambient, configured []string) []string {
+	env := make([]string, 0, len(configured))
+	for _, entry := range ambient {
+		name, _, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		switch name {
+		case "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TMPDIR", "TERM",
+			"SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "TZ":
+		default:
+			if !strings.HasPrefix(name, "LC_") && !strings.HasPrefix(name, "XDG_") {
+				continue
+			}
+		}
+		env = append(env, entry)
+	}
+	// os/exec uses the last entry for duplicate keys.
+	return append(env, configured...)
+}
+
 // runStdioServer runs a stdio MCP server and returns the client.
 func runStdioServer(ctx context.Context, s *model.McpServer, initReqTimeoutSec int) (*client.Client, error) {
 	return runStdioServerLifetime(ctx, s, initReqTimeoutSec, false)
@@ -423,7 +436,7 @@ func runStdioServerLifetime(ctx context.Context, s *model.McpServer, initReqTime
 		} else {
 			cmd = registrationCommand(command, args...)
 		}
-		cmd.Env = append(os.Environ(), env...)
+		cmd.Env = stdioEnvironment(os.Environ(), env)
 		return cmd, nil
 	}))
 	if err = ctx.Err(); err != nil {
@@ -507,7 +520,7 @@ func createSSEMcpServerConn(
 	}
 
 	var (
-		opts []transport.ClientOption
+		opts = []transport.ClientOption{transport.WithHTTPClient(upstreamHTTP)}
 		c    *client.Client
 	)
 	if conf.BearerToken != "" {
@@ -527,6 +540,7 @@ func createSSEMcpServerConn(
 					return nil, fmt.Errorf("failed to decode stored OAuth scopes for server %s: %w", s.Name, err)
 				}
 				oauthConfig := client.OAuthConfig{
+					HTTPClient:   upstreamOAuthHTTP,
 					ClientID:     tokenModel.ClientID,
 					ClientSecret: tokenModel.ClientSecret,
 					RedirectURI:  tokenModel.RedirectURI,
