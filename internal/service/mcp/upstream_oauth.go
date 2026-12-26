@@ -470,7 +470,7 @@ func (m *MCPService) CompleteUpstreamOAuthSession(ctx context.Context, sessionID
 	match := model.UpstreamOAuthPendingSession{SessionID: sessionID}
 	session, err := pendingOAuthSession(m.db.WithContext(ctx), match)
 	if errors.Is(err, apierrors.ErrNotFound) {
-		result, lookupErr := m.findOAuthSessionResult(ctx, sessionID, now)
+		result, lookupErr := findOAuthSessionResult(m.db.WithContext(ctx), sessionID, now)
 		if lookupErr == nil && result.Status == OAuthSessionExpired {
 			return nil, errOAuthSessionExpired
 		}
@@ -492,6 +492,20 @@ func (m *MCPService) CompleteUpstreamOAuthSession(ctx context.Context, sessionID
 		}
 		return nil, errOAuthSessionExpired
 	}
+	// Track the callback before claiming the row. Once the claim succeeds,
+	// cancellation can always find this callback until it releases the name.
+	ctx, cancel := context.WithCancel(ctx)
+	completion := &oauthCompletion{cancel: cancel, done: make(chan struct{})}
+	if _, exists := m.oauthCompletions.LoadOrStore(sessionID, completion); exists {
+		cancel()
+		return nil, conflict("oauth_session_unavailable")
+	}
+	defer func() {
+		cancel()
+		close(completion.done)
+		m.oauthCompletions.Delete(sessionID)
+	}()
+
 	claimedUntil := now.Add(RegistrationDeadline + oauthCleanupTimeout)
 	claimed := oauthAttempt(m.db.WithContext(ctx), session).
 		Where("state = ? AND expires_at > ? AND claimed_until IS NULL", state, now).
@@ -552,7 +566,10 @@ func (m *MCPService) CompleteUpstreamOAuthSession(ctx context.Context, sessionID
 	if err != nil {
 		return nil, err
 	}
-	defer func() { m.finishRegistration(server.Name, worker, false, resultErr) }()
+	defer func() {
+		m.finishRegistration(server.Name, worker, false, resultErr)
+		completion.cleanupErr = worker.cleanupErr
+	}()
 	if err := m.acquireCreateSlot(workerCtx, worker); err != nil {
 		return nil, err
 	}
@@ -638,7 +655,7 @@ func getStoredUpstreamOAuthToken(db *gorm.DB, serverName string) (*model.Upstrea
 }
 
 func (m *MCPService) deleteLegacyServerOAuthState(server *model.McpServer) error {
-	return m.db.Transaction(func(tx *gorm.DB) error {
+	return upstreamRegistrationTransaction(m.db, server.Name, func(tx *gorm.DB) error {
 		// Promotion also takes the pending attempt before changing the server row.
 		attempts := tx.Where("server_name = ?", server.Name)
 		if err := consumeOAuthSessions(tx, attempts, OAuthSessionCancelled, time.Now()); err != nil {

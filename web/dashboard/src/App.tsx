@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useMemo, useState } from "react";
 import logoUrl from "@repo-assets/logo.png";
 import { api } from "@/lib/api";
+import { createOAuthCancellation } from "@/lib/register-oauth";
 import type {
   AppSection,
   DashboardCreateToolGroupInput,
@@ -473,10 +474,12 @@ export default function App() {
   const [registerForm, setRegisterForm] = useState<RegisterServerFormState>(createInitialRegisterForm());
   const [registerError, setRegisterError] = useState("");
   const [registerOAuth, setRegisterOAuth] = useState<RegisterOAuthState | null>(null);
+  const [cancelOAuthAttempt] = useState(() => createOAuthCancellation(api.cancelOAuthSession));
   const [toolGroupOpen, setToolGroupOpen] = useState(false);
   const [toolGroupForm, setToolGroupForm] = useState<ToolGroupFormState>(createInitialToolGroupForm());
   const [toolGroupError, setToolGroupError] = useState("");
   const [busyKeys, setBusyKeys] = useState<Record<string, boolean>>({});
+  const cancellingOAuth = Boolean(busyKeys["cancel-oauth"]);
 
   async function loadDashboardData(silent = false) {
     if (!silent) {
@@ -664,23 +667,31 @@ export default function App() {
     setRegisterForm(createInitialRegisterForm());
   }
 
-  async function restartRegisterOAuth() {
+  function requestOAuthCancellation(onCancelled: () => void) {
     if (!registerOAuth) {
       return;
     }
     const sessionID = registerOAuth.authorization.session_id;
-    setBusy("cancel-oauth", true);
-    try {
-      await api.cancelOAuthSession(sessionID);
-      setRegisterOAuth((current) => current?.authorization.session_id === sessionID ? null : current);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "Failed to cancel OAuth authorization.";
-      setRegisterOAuth((current) =>
-        current?.authorization.session_id === sessionID ? { ...current, error: message } : current,
-      );
-    } finally {
-      setBusy("cancel-oauth", false);
+    void cancelOAuthAttempt(sessionID, {
+      onBusyChange: (busy) => setBusy("cancel-oauth", busy),
+      onCancelled,
+      onError: (message) => {
+        setRegisterOAuth((current) =>
+          current?.authorization.session_id === sessionID ? { ...current, error: message } : current,
+        );
+      },
+    });
+  }
+
+  function dismissRegisterModal() {
+    if (isBusy("register-server")) {
+      return;
     }
+    if (registerOAuth) {
+      requestOAuthCancellation(closeRegisterModal);
+      return;
+    }
+    closeRegisterModal();
   }
 
   function openToolGroupModal() {
@@ -763,7 +774,7 @@ export default function App() {
   }
 
   useEffect(() => {
-    if (!registerOAuth?.hasOpenedBrowser) {
+    if (!registerOAuth?.hasOpenedBrowser || cancellingOAuth) {
       return;
     }
 
@@ -825,7 +836,7 @@ export default function App() {
       controller.abort();
       window.clearTimeout(timer);
     }
-  }, [registerOAuth?.authorization.session_id, registerOAuth?.hasOpenedBrowser])
+  }, [registerOAuth?.authorization.session_id, registerOAuth?.hasOpenedBrowser, cancellingOAuth])
 
   async function toggleServerEnabled(server: DashboardServer) {
     const nextEnabled = !server.enabled;
@@ -1946,14 +1957,19 @@ export default function App() {
         ) : null}
 
         {registerOpen ? (
-          <div className="modal-backdrop" onClick={closeRegisterModal} role="presentation">
+          <div className="modal-backdrop" onClick={dismissRegisterModal} role="presentation">
             <section className="modal-panel" onClick={(event) => event.stopPropagation()}>
               <div className="modal-header">
                 <div>
                   <p className="panel-label">Add server</p>
                   <h2>{registerOAuth ? "Complete OAuth authorization" : "Register an MCP server"}</h2>
                 </div>
-                <button className="secondary-action" onClick={closeRegisterModal} type="button">
+                <button
+                  className="secondary-action"
+                  disabled={isBusy("register-server") || cancellingOAuth}
+                  onClick={dismissRegisterModal}
+                  type="button"
+                >
                   Close
                 </button>
               </div>
@@ -1979,7 +1995,7 @@ export default function App() {
                       </p>
                     ) : null}
                   </div>
-                  {registerOAuth.error ? <p className="form-error">{registerOAuth.error}</p> : null}
+                  {registerOAuth.error ? <p className="form-error" role="alert">{registerOAuth.error}</p> : null}
                 </div>
               ) : (
                 <>
@@ -2188,19 +2204,24 @@ export default function App() {
                   <>
                     <button
                       className="secondary-action"
-                      disabled={isBusy("cancel-oauth")}
-                      onClick={() => void restartRegisterOAuth()}
+                      disabled={cancellingOAuth}
+                      onClick={() => requestOAuthCancellation(() => setRegisterOAuth(null))}
                       type="button"
                     >
-                      Start over
+                      {cancellingOAuth ? "Cancelling..." : "Start over"}
                     </button>
-                    <button className="primary-action" disabled={isBusy("cancel-oauth")} onClick={startRegisterOAuth} type="button">
+                    <button className="primary-action" disabled={cancellingOAuth} onClick={startRegisterOAuth} type="button">
                       {registerOAuth.hasOpenedBrowser ? "Open OAuth again" : "Continue OAuth"}
                     </button>
                   </>
                 ) : (
                   <>
-                    <button className="secondary-action" onClick={closeRegisterModal} type="button">
+                    <button
+                      className="secondary-action"
+                      disabled={isBusy("register-server")}
+                      onClick={dismissRegisterModal}
+                      type="button"
+                    >
                       Cancel
                     </button>
                     <button

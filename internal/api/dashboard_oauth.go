@@ -70,6 +70,10 @@ func (s *Server) dashboardOAuthSessionHandler() gin.HandlerFunc {
 func (s *Server) dashboardCancelOAuthSessionHandler() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if err := s.mcpService.CancelUpstreamOAuthSession(c.Request.Context(), c.Param("id")); err != nil {
+			if errors.Is(err, mcp.ErrUpstreamOAuthSessionCompleted) {
+				c.JSON(http.StatusConflict, gin.H{"error": "OAuth authorization already completed."})
+				return
+			}
 			handleServiceError(c, err)
 			return
 		}

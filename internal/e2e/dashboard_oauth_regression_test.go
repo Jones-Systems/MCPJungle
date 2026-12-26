@@ -132,4 +132,12 @@ func TestDashboardOAuthCancelReleasesOnlyTheSelectedAttempt(t *testing.T) {
 	secondPath := "/api/dashboard/oauth/session/" + second.AuthorizationRequired.SessionID
 	cancel(firstPath)
 	checkStatus(secondPath, "pending")
+
+	resp = authorizeAndCompleteOAuth(t, env, second, "")
+	drain(resp)
+	require.Equal(t, http.StatusCreated, resp.StatusCode)
+	resp = env.do(t, http.MethodDelete, secondPath, nil, "")
+	drain(resp)
+	require.Equal(t, http.StatusConflict, resp.StatusCode)
+	checkStatus(secondPath, "completed")
 }

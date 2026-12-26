@@ -26,6 +26,15 @@ const (
 
 var errOAuthSessionExpired = fmt.Errorf("upstream OAuth session expired: %w", apierrors.ErrInvalidInput)
 
+// ErrUpstreamOAuthSessionCompleted reports that publication won the cancellation race.
+var ErrUpstreamOAuthSessionCompleted = errors.New("upstream OAuth session already completed")
+
+type oauthCompletion struct {
+	cancel     context.CancelFunc
+	done       chan struct{}
+	cleanupErr error // read only after done is closed
+}
+
 func oauthSessionNotFound() error {
 	return fmt.Errorf("upstream OAuth session not found: %w", apierrors.ErrNotFound)
 }
@@ -127,9 +136,9 @@ func consumeOAuthSession(tx *gorm.DB, attempt *gorm.DB, session *model.UpstreamO
 	return tx.Create(&result).Error
 }
 
-func (m *MCPService) findOAuthSessionResult(ctx context.Context, sessionID string, now time.Time) (*model.UpstreamOAuthSessionResult, error) {
+func findOAuthSessionResult(db *gorm.DB, sessionID string, now time.Time) (*model.UpstreamOAuthSessionResult, error) {
 	var result model.UpstreamOAuthSessionResult
-	err := m.db.WithContext(ctx).Where("session_id = ? AND retain_until > ?", sessionID, now.UTC()).First(&result).Error
+	err := db.Where("session_id = ? AND retain_until > ?", sessionID, now.UTC()).First(&result).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, oauthSessionNotFound()
 	}
@@ -159,7 +168,7 @@ func (m *MCPService) GetUpstreamOAuthSessionStatus(ctx context.Context, sessionI
 	} else if !errors.Is(err, apierrors.ErrNotFound) {
 		return nil, err
 	}
-	return m.findOAuthSessionResult(ctx, sessionID, now)
+	return findOAuthSessionResult(m.db.WithContext(ctx), sessionID, now)
 }
 
 // GetPendingUpstreamOAuthSessionByState resolves the provider callback state.
@@ -193,8 +202,39 @@ func (m *MCPService) FailUpstreamOAuthSession(ctx context.Context, state string)
 // CancelUpstreamOAuthSession releases a browser attempt and keeps its outcome
 // available to pollers. Repeated cancellation preserves any terminal result.
 func (m *MCPService) CancelUpstreamOAuthSession(ctx context.Context, sessionID string) error {
-	return m.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	now := time.Now()
+	err := m.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		attempt := tx.Where("session_id = ? AND state <> ''", sessionID)
-		return consumeOAuthSessions(tx, attempt, OAuthSessionCancelled, time.Now())
+		if err := consumeOAuthSessions(tx, attempt, OAuthSessionCancelled, now); err != nil {
+			return err
+		}
+		result, err := findOAuthSessionResult(tx, sessionID, now)
+		if errors.Is(err, apierrors.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if result.Status == OAuthSessionCompleted {
+			return ErrUpstreamOAuthSessionCompleted
+		}
+		return nil
 	})
+	if err != nil {
+		return err
+	}
+	// Cancel only after commit so the callback cannot record failure in place
+	// of cancellation. A repeated DELETE also waits for any remaining cleanup.
+	active, ok := m.oauthCompletions.Load(sessionID)
+	if !ok {
+		return nil
+	}
+	completion := active.(*oauthCompletion)
+	completion.cancel()
+	select {
+	case <-completion.done:
+		return completion.cleanupErr
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }

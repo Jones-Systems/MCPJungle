@@ -2,9 +2,11 @@ package mcp
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"log"
 	"net"
 	"net/url"
@@ -132,6 +134,23 @@ func setOAuthCleanupError(worker *registrationWorker, err error) bool {
 	return false
 }
 
+func upstreamRegistrationTransaction(db *gorm.DB, name string, update func(*gorm.DB) error) error {
+	if db.Dialector.Name() != "postgres" {
+		return db.Transaction(update)
+	}
+
+	// Reservation, promotion and deregistration share this key across gateways,
+	// even when there is no pending row to lock.
+	hash := fnv.New64a()
+	_, _ = hash.Write([]byte("mcpjungle/upstream-registration/" + name))
+	return db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec("SELECT pg_advisory_xact_lock(?)", int64(hash.Sum64())).Error; err != nil {
+			return fmt.Errorf("failed to lock upstream registration name: %w", err)
+		}
+		return update(tx)
+	}, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+}
+
 func (m *MCPService) reserveUpstreamOAuthName(ctx context.Context, server *model.McpServer, target string, force bool, initiatedBy string) (*model.UpstreamOAuthPendingSession, error) {
 	now := time.Now().UTC()
 	if err := m.sweepUpstreamOAuthSessions(ctx, now); err != nil {
@@ -151,7 +170,7 @@ func (m *MCPService) reserveUpstreamOAuthName(ctx context.Context, server *model
 		SessionID: sessionID, ServerName: server.Name, Transport: server.Transport, UpstreamURL: target,
 		ServerInput: []byte("{}"), Force: force, InitiatedBy: initiatedBy, ExpiresAt: deadline,
 	}
-	err = m.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err = upstreamRegistrationTransaction(m.db.WithContext(ctx), server.Name, func(tx *gorm.DB) error {
 		// A competing publisher can consume its reservation while this insert
 		// waits. Read the server only after the insert has acquired the name.
 		insert := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(session)
@@ -267,10 +286,10 @@ func (m *MCPService) finishUpstreamRegistration(ctx context.Context, server *mod
 		}
 	}
 
-	return m.withRegistrationPublication(ctx, server.Name, func() error {
-		var previous *model.McpServer
+	var previous *model.McpServer
+	err = m.withRegistrationPublication(ctx, server.Name, func() error {
 		var removed upstreamCatalogNames
-		err := m.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		err := upstreamRegistrationTransaction(m.db.WithContext(ctx), server.Name, func(tx *gorm.DB) error {
 			attempt := oauthAttempt(tx, session)
 			now := time.Now().UTC()
 			if credentials != nil {
@@ -320,13 +339,24 @@ func (m *MCPService) finishUpstreamRegistration(ctx context.Context, server *mod
 			return fmt.Errorf("failed to register upstream MCP server: %w", err)
 		}
 		if previous != nil {
-			// Retire the cached client after commit while session admission is gated.
-			m.sessionManager.CloseSession(previous.Name)
 			m.unpublishUpstreamCatalog(previous, removed)
 		}
 		m.publishUpstreamCatalog(server, catalog)
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	if previous != nil {
+		// Keep this name's worker until retirement finishes, but let other
+		// registrations create and publish while the upstream session closes.
+		if worker.holdsCreateSlot {
+			worker.holdsCreateSlot = false
+			m.registration.createSlot <- struct{}{}
+		}
+		m.sessionManager.CloseSession(server.Name)
+	}
+	return nil
 }
 
 type upstreamCatalog struct {

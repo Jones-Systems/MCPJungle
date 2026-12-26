@@ -52,6 +52,8 @@ type MCPService struct {
 	// (registered or (re)enabled) in mcpjungle.
 	toolAdditionCallback ToolAdditionCallback
 
+	oauthCompletions sync.Map // OAuth session ID to *oauthCompletion
+
 	metrics telemetry.CustomMetrics
 
 	mcpServerInitReqTimeoutSec int

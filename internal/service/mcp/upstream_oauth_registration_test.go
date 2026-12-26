@@ -1,6 +1,8 @@
 package mcp
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,12 +15,14 @@ import (
 	"time"
 
 	mcpgotransport "github.com/mark3labs/mcp-go/client/transport"
+	mcpserver "github.com/mark3labs/mcp-go/server"
 	"github.com/mcpjungle/mcpjungle/internal/db"
 	"github.com/mcpjungle/mcpjungle/internal/migrations"
 	"github.com/mcpjungle/mcpjungle/internal/model"
 	"github.com/mcpjungle/mcpjungle/pkg/apierrors"
 	"github.com/mcpjungle/mcpjungle/pkg/types"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
 
@@ -120,6 +124,49 @@ func TestOAuthNameReservationRechecksServerAfterConcurrentPublication(t *testing
 	var reservations int64
 	require.NoError(t, contender.Model(&model.UpstreamOAuthPendingSession{}).Count(&reservations).Error)
 	require.Zero(t, reservations)
+}
+
+func TestUpstreamRegistrationPostgresNameLock(t *testing.T) {
+	pool, err := setupTestDBForServerLifecycle(t).DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, pool.Close()) })
+	// Use the PostgreSQL dialect and a real transaction, replacing only the
+	// advisory-lock execution so the ordinary suite needs no PostgreSQL server.
+	postgresDB, err := gorm.Open(postgres.New(postgres.Config{Conn: pool}), &gorm.Config{})
+	require.NoError(t, err)
+	var lockedTx *sql.Tx
+	var keys []int64
+	var lockError error
+	require.NoError(t, postgresDB.Callback().Raw().Replace("gorm:raw", func(tx *gorm.DB) {
+		require.IsType(t, (*sql.Tx)(nil), tx.Statement.ConnPool)
+		lockedTx = tx.Statement.ConnPool.(*sql.Tx)
+		require.Equal(t, "SELECT pg_advisory_xact_lock($1)", tx.Statement.SQL.String())
+		require.Len(t, tx.Statement.Vars, 1)
+		require.IsType(t, int64(0), tx.Statement.Vars[0])
+		keys = append(keys, tx.Statement.Vars[0].(int64))
+		if lockError != nil {
+			_ = tx.AddError(lockError)
+		}
+	}))
+
+	for _, name := range []string{"todoist", "unrelated", "todoist"} {
+		lockedTx = nil
+		require.NoError(t, upstreamRegistrationTransaction(postgresDB.WithContext(t.Context()), name, func(tx *gorm.DB) error {
+			require.NotNil(t, lockedTx)
+			require.Same(t, lockedTx, tx.Statement.ConnPool)
+			return nil
+		}))
+	}
+	require.Len(t, keys, 3)
+	require.Equal(t, keys[0], keys[2])
+	require.NotEqual(t, keys[0], keys[1])
+
+	lockError = errors.New("advisory lock failed")
+	err = upstreamRegistrationTransaction(postgresDB.WithContext(t.Context()), "todoist", func(*gorm.DB) error {
+		t.Fatal("registration ran without its name lock")
+		return nil
+	})
+	require.ErrorIs(t, err, lockError)
 }
 
 func TestOAuthNameRemainsReservedFromDiscoveryThroughCallback(t *testing.T) {
@@ -227,6 +274,56 @@ func TestOAuthPromotionRollsBackServerCatalogAndLiveCredentials(t *testing.T) {
 	staleConfig, err := storedUpstreamOAuthConfig(t.Context(), db, original)
 	require.NoError(t, err)
 	require.Nil(t, staleConfig)
+}
+
+func TestOAuthPromotionAllowsUnrelatedRegistrationDuringSessionClose(t *testing.T) {
+	service, setup := newOAuthCapableService(t)
+	pool, err := setup.DB.DB()
+	require.NoError(t, err)
+	pool.SetMaxOpenConns(1)
+	entered, release := make(chan struct{}), make(chan struct{})
+	var blockClose atomic.Bool
+	oldUpstream := newMockOAuthUpstream(t, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodDelete && blockClose.Load() {
+				close(entered)
+				<-release
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	old := startOAuthAttempt(t, service, oauthRegistrationInput(oldUpstream.server.URL), false)
+	registered, err := service.CompleteUpstreamOAuthSession(t.Context(), old.SessionID, "code", old.State)
+	require.NoError(t, err)
+	_, err = service.sessionManager.GetOrCreateSession(t.Context(), registered)
+	require.NoError(t, err)
+	blockClose.Store(true)
+
+	replacementUpstream := newMockOAuthUpstream(t)
+	replacement := startOAuthAttempt(t, service, oauthRegistrationInput(replacementUpstream.server.URL), true)
+	done := make(chan error, 1)
+	go func() {
+		_, err := service.CompleteUpstreamOAuthSession(t.Context(), replacement.SessionID, "code", replacement.State)
+		done <- err
+	}()
+	awaitOAuthRequest(t, entered)
+
+	upstream := newUpstreamStreamableHTTPServer(t, mcpserver.NewMCPServer("unrelated", "1.0", mcpserver.WithToolCapabilities(false)))
+	defer upstream.Close()
+	input := oauthRegistrationInput(upstream.URL)
+	input.Name = "unrelated"
+	server := newOAuthHTTPServerModel(t, input.URL)
+	server.Name = input.Name
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	registerErr := service.RegisterMcpServerWithOAuthSupport(ctx, input, server, false, "")
+	unblock()
+	require.NoError(t, <-done)
+	require.NoError(t, registerErr, "the unrelated server should publish while the old session is closing")
+	_, err = service.GetMcpServer(input.Name)
+	require.NoError(t, err)
 }
 
 func TestOAuthAttemptRejectsChangedUpstreamBeforeExchange(t *testing.T) {
@@ -382,6 +479,7 @@ func TestOAuthCallbackClaimSurvivesExpiryAndConcurrentDenial(t *testing.T) {
 	completed, err := other.GetUpstreamOAuthSessionStatus(t.Context(), attempt.SessionID)
 	require.NoError(t, err)
 	require.Equal(t, OAuthSessionCompleted, completed.Status)
+	require.ErrorIs(t, service.CancelUpstreamOAuthSession(t.Context(), attempt.SessionID), ErrUpstreamOAuthSessionCompleted)
 	var count int64
 	require.NoError(t, setup.DB.Unscoped().Model(&attempt).Where("session_id = ?", attempt.SessionID).Count(&count).Error)
 	require.Zero(t, count)
@@ -451,6 +549,71 @@ func TestOAuthCancellationPreventsClaimedCallbackFromPublishing(t *testing.T) {
 	require.ErrorIs(t, err, apierrors.ErrNotFound)
 }
 
+func TestOAuthCancellationWaitsForLocalCallbackToReleaseName(t *testing.T) {
+	service, setup := newOAuthCapableService(t)
+	pool, err := setup.DB.DB()
+	require.NoError(t, err)
+	pool.SetMaxOpenConns(1)
+	entered, tokenCancelled := make(chan struct{}), make(chan struct{})
+	upstream := newMockOAuthUpstream(t, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/token" {
+				if err := r.ParseForm(); err != nil {
+					http.Error(w, "invalid token request", http.StatusBadRequest)
+					return
+				}
+				close(entered)
+				<-r.Context().Done()
+				close(tokenCancelled)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+	input := oauthRegistrationInput(upstream.server.URL)
+	attempt := startOAuthAttempt(t, service, input, false)
+	callbackCtx, cancelCallback := context.WithCancel(t.Context())
+	defer cancelCallback()
+	callbackDone := make(chan error, 1)
+	go func() {
+		_, err := service.CompleteUpstreamOAuthSession(callbackCtx, attempt.SessionID, "code", attempt.State)
+		callbackDone <- err
+	}()
+	awaitOAuthRequest(t, entered)
+
+	// Keep finishRegistration from releasing the name until the DELETE has cancelled the callback.
+	require.NoError(t, service.registration.lock(t.Context()))
+	unlock := sync.OnceFunc(service.registration.unlock)
+	defer unlock()
+	cancelCtx, stopWaiting := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stopWaiting()
+	cancelDone := make(chan error, 1)
+	go func() { cancelDone <- service.CancelUpstreamOAuthSession(cancelCtx, attempt.SessionID) }()
+	select {
+	case <-tokenCancelled:
+	case err := <-cancelDone:
+		t.Fatalf("cancellation returned before the callback was cancelled: %v", err)
+	case <-cancelCtx.Done():
+		t.Fatal("the callback's token request was not cancelled")
+	}
+	select {
+	case err := <-cancelDone:
+		t.Fatalf("cancellation returned while the callback still held the name: %v", err)
+	default:
+	}
+	stopWaiting()
+	require.ErrorIs(t, <-cancelDone, context.Canceled)
+
+	unlock()
+	require.NoError(t, service.CancelUpstreamOAuthSession(t.Context(), attempt.SessionID))
+	retry := startOAuthAttempt(t, service, input, false)
+	require.NotEqual(t, attempt.SessionID, retry.SessionID)
+	require.Error(t, <-callbackDone)
+	result, err := service.GetUpstreamOAuthSessionStatus(t.Context(), attempt.SessionID)
+	require.NoError(t, err)
+	require.Equal(t, OAuthSessionCancelled, result.Status)
+}
+
 func TestSQLiteOAuthDeadlinesSurviveDSTFallbackAcrossUpgrade(t *testing.T) {
 	service, setup := newOAuthCapableService(t)
 	// The later instant sorts first if SQLite compares these local clock times.
@@ -490,14 +653,15 @@ func TestSQLiteOAuthDeadlinesSurviveDSTFallbackAcrossUpgrade(t *testing.T) {
 		_, err := pendingOAuthSession(setup.DB, model.UpstreamOAuthPendingSession{SessionID: attempt.SessionID})
 		require.NoErrorf(t, err, "attempt %s is still live", attempt.SessionID)
 	}
-	result, err := service.findOAuthSessionResult(t.Context(), terminal.SessionID, now)
+	db := setup.DB.WithContext(t.Context())
+	result, err := findOAuthSessionResult(db, terminal.SessionID, now)
 	require.NoError(t, err)
 	require.Equal(t, OAuthSessionFailed, result.Status)
 
 	require.NoError(t, service.sweepUpstreamOAuthSessions(t.Context(), liveUntil))
-	result, err = service.findOAuthSessionResult(t.Context(), claimed.SessionID, liveUntil)
+	result, err = findOAuthSessionResult(db, claimed.SessionID, liveUntil)
 	require.NoError(t, err)
 	require.Equal(t, OAuthSessionExpired, result.Status)
-	_, err = service.findOAuthSessionResult(t.Context(), terminal.SessionID, liveUntil)
+	_, err = findOAuthSessionResult(db, terminal.SessionID, liveUntil)
 	require.ErrorIs(t, err, apierrors.ErrNotFound)
 }
