@@ -31,7 +31,75 @@ type ManagedSession struct {
 	LastUsedAt      time.Time
 
 	cancel   context.CancelFunc
-	inFlight int // guarded by SessionManager.mu
+	inFlight int              // guarded by SessionManager.mu
+	gaps     sessionReuseGaps // guarded by SessionManager.mu
+}
+
+// Count only transitions from idle to busy. Report cumulative thresholds once
+// at close so a busy session produces no per-request logs or unbounded history.
+type sessionReuseGaps struct {
+	total, over3m, over5m, over25m uint64
+}
+
+func (g *sessionReuseGaps) record(gap time.Duration) {
+	g.total++
+	if gap > 3*time.Minute {
+		g.over3m++
+	}
+	if gap > 5*time.Minute {
+		g.over5m++
+	}
+	if gap > 25*time.Minute {
+		g.over25m++
+	}
+}
+
+// The adapter appends a random 32-character lowercase hex suffix. Never use
+// registration names, even truncated ones, as log fields.
+func sessionService(name string) string {
+	if name == "context7" {
+		return "docs"
+	}
+	prefixLen := len(name) - 32
+	if prefixLen <= 0 {
+		return "other"
+	}
+	for _, c := range name[prefixLen:] {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return "other"
+		}
+	}
+	switch name[:prefixLen] {
+	case "pilot-playwright-":
+		return "browser"
+	case "pilot-next-devtools-":
+		return "devtools"
+	case "pilot-shadcn-":
+		return "ui"
+	default:
+		return "other"
+	}
+}
+
+func sessionOutcome(err error) string {
+	if err != nil {
+		return "error"
+	}
+	return "success"
+}
+
+type sessionCloseReason string
+
+const (
+	sessionRetired     sessionCloseReason = "retired"
+	sessionInvalidated sessionCloseReason = "invalidated"
+	sessionExpired     sessionCloseReason = "idle"
+	sessionOpenFailed  sessionCloseReason = "open_failed"
+)
+
+func (sm *SessionManager) logSessionClose(name string, reason sessionCloseReason, err error, idle time.Duration, gaps sessionReuseGaps) {
+	sm.logf("[SessionManager] event=close service=%s outcome=%s reason=%s idle_ms=%d reuse_gaps=%d over_3m=%d over_5m=%d over_25m=%d",
+		sessionService(name), sessionOutcome(err), reason, idle/time.Millisecond, gaps.total, gaps.over3m, gaps.over5m, gaps.over25m)
 }
 
 type sessionStart struct {
@@ -85,6 +153,7 @@ type SessionManager struct {
 	initReqTimeoutSec int
 	cleanupDone       chan struct{}
 	cleanupStopChan   chan struct{}
+	logf              func(string, ...any)
 	createSessionFunc func(ctx context.Context, s *model.McpServer, initReqTimeoutSec int) (*client.Client, error)
 }
 
@@ -116,6 +185,7 @@ func NewSessionManager(cfg *SessionManagerConfig) *SessionManager {
 		idleTimeoutSec:    idleTimeout,
 		initReqTimeoutSec: cfg.InitReqTimeoutSec,
 		cleanupStopChan:   make(chan struct{}),
+		logf:              log.Printf,
 	}
 	return sm
 }
@@ -153,13 +223,16 @@ func (sm *SessionManager) beginStart(ctx context.Context, server *model.McpServe
 	return openCtx, func(err error) {
 		cancel()
 		sm.mu.Lock()
-		defer sm.mu.Unlock()
-		sm.rememberCleanupFailureLocked(name, err)
+		failed := sm.rememberCleanupFailureLocked(name, err)
 		delete(sm.starts[name], start)
 		if len(sm.starts[name]) == 0 {
 			delete(sm.starts, name)
 		}
 		close(start.done)
+		sm.mu.Unlock()
+		if failed {
+			sm.logf("[SessionManager] event=stateless_cleanup service=%s outcome=error", sessionService(name))
+		}
 	}, nil
 }
 
@@ -228,8 +301,12 @@ func (sm *SessionManager) acquire(ctx context.Context, server *model.McpServer) 
 				sm.mu.Unlock()
 				return nil, &replacedManagedSession{session: session}
 			}
+			now := time.Now()
+			if session.inFlight == 0 {
+				session.gaps.record(now.Sub(session.LastUsedAt))
+			}
 			session.inFlight++
-			session.LastUsedAt = time.Now()
+			session.LastUsedAt = now
 			sm.mu.Unlock()
 			return session, nil
 		}
@@ -254,12 +331,15 @@ func (sm *SessionManager) initialize(ctx context.Context, server *model.McpServe
 		ServerName: server.Name, ServerID: server.ID, ServerCreatedAt: server.CreatedAt, cancel: cancel,
 	}
 	var err error
+	started := time.Now()
 	if sm.createSessionFunc != nil {
 		session.Client, err = sm.createSessionFunc(ctx, server, sm.initReqTimeoutSec)
 	} else {
 		session.Client, err = createMcpServerConnectionWithLifetime(ctx, sessionCtx, sm.db, server, sm.initReqTimeoutSec, true)
 	}
+	latency := time.Since(started)
 
+	var cleanupFailed bool
 	sm.mu.Lock()
 	openerCanceled := ctx.Err()
 	if err == nil {
@@ -267,10 +347,15 @@ func (sm *SessionManager) initialize(ctx context.Context, server *model.McpServe
 	}
 	if err != nil {
 		sm.mu.Unlock()
-		err = errors.Join(err, session.close())
+		closeErr := session.close()
+		if session.Client != nil {
+			// Cancellation can win after the opener returns a live client.
+			defer sm.logSessionClose(server.Name, sessionOpenFailed, closeErr, 0, sessionReuseGaps{})
+		}
+		err = errors.Join(err, closeErr)
 		err = fmt.Errorf("failed to create session for server %q: %w", server.Name, err)
 		sm.mu.Lock()
-		sm.rememberCleanupFailureLocked(server.Name, err)
+		cleanupFailed = sm.rememberCleanupFailureLocked(server.Name, err)
 		session = nil
 	} else {
 		now := time.Now()
@@ -288,6 +373,8 @@ func (sm *SessionManager) initialize(ctx context.Context, server *model.McpServe
 	delete(sm.creating, server.Name)
 	close(pending.done)
 	sm.mu.Unlock()
+	sm.logf("[SessionManager] event=open service=%s outcome=%s latency_ms=%d cleanup_failed=%t",
+		sessionService(server.Name), sessionOutcome(err), latency/time.Millisecond, cleanupFailed)
 	return session, err
 }
 
@@ -311,12 +398,13 @@ func (s *ManagedSession) close() error {
 	return nil
 }
 
-func (sm *SessionManager) rememberCleanupFailureLocked(name string, err error) {
+func (sm *SessionManager) rememberCleanupFailureLocked(name string, err error) bool {
 	var failure *ConnectionCleanupError
 	if errors.As(err, &failure) {
-		log.Printf("[SessionManager] Error closing session for server %q: %v", name, failure.Err)
 		sm.closeFailures[name] = errors.Join(sm.closeFailures[name], failure.Err)
+		return true
 	}
+	return false
 }
 
 func (t *sessionTransition) wait(ctx context.Context) (err error, completed bool) {
@@ -346,6 +434,10 @@ func (t *sessionTransition) waitForClose(ctx context.Context) error {
 // concurrent closers. A predicate limits retirement to the matching cached
 // generation and is evaluated under the lock that protects session acquisition.
 func (sm *SessionManager) closeSession(ctx context.Context, name string, shouldClose func(*ManagedSession) bool) error {
+	return sm.closeSessionWithReason(ctx, name, sessionRetired, shouldClose)
+}
+
+func (sm *SessionManager) closeSessionWithReason(ctx context.Context, name string, reason sessionCloseReason, shouldClose func(*ManagedSession) bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -372,7 +464,7 @@ func (sm *SessionManager) closeSession(ctx context.Context, name string, shouldC
 			return nil
 		}
 	}
-	pending, err := sm.scheduleCloseLocked(name, generation)
+	pending, err := sm.scheduleCloseLocked(name, generation, reason)
 	sm.mu.Unlock()
 	if pending == nil {
 		return err
@@ -382,7 +474,7 @@ func (sm *SessionManager) closeSession(ctx context.Context, name string, shouldC
 
 // scheduleCloseLocked fences new leases immediately. Retirement continues even
 // if a caller stops waiting for its outcome.
-func (sm *SessionManager) scheduleCloseLocked(name string, generation *ManagedSession) (*sessionTransition, error) {
+func (sm *SessionManager) scheduleCloseLocked(name string, generation *ManagedSession, reason sessionCloseReason) (*sessionTransition, error) {
 	if pending := sm.closing[name]; pending != nil {
 		if generation == nil && !pending.drainAllStarts {
 			pending.drainAllStarts = true
@@ -403,7 +495,7 @@ func (sm *SessionManager) scheduleCloseLocked(name string, generation *ManagedSe
 
 	pending := &sessionTransition{done: make(chan struct{}), drainAllStarts: generation == nil}
 	sm.closing[name] = pending
-	go sm.finishClose(name, pending, starts)
+	go sm.finishClose(name, pending, starts, reason)
 	return pending, nil
 }
 
@@ -418,13 +510,21 @@ func (sm *SessionManager) cancelStartsLocked(name string, matches func(*sessionS
 	return starts
 }
 
-func (sm *SessionManager) finishClose(name string, pending *sessionTransition, starts []<-chan struct{}) {
+func (sm *SessionManager) finishClose(name string, pending *sessionTransition, starts []<-chan struct{}, reason sessionCloseReason) {
 	for _, done := range starts {
 		<-done
 	}
 
+	var gaps sessionReuseGaps
+	var idle time.Duration
 	sm.mu.RLock()
 	session := sm.sessions[name]
+	if session != nil {
+		gaps = session.gaps
+		if session.inFlight == 0 && !session.LastUsedAt.IsZero() {
+			idle = time.Since(session.LastUsedAt)
+		}
+	}
 	sm.mu.RUnlock()
 	var err error
 	if session != nil {
@@ -432,7 +532,6 @@ func (sm *SessionManager) finishClose(name string, pending *sessionTransition, s
 	}
 
 	sm.mu.Lock()
-	defer sm.mu.Unlock()
 	if pending.drainAllStarts && len(sm.starts[name]) != 0 {
 		// A name-wide close can widen the retirement while the client is closing.
 		remaining := make([]<-chan struct{}, 0, len(sm.starts[name]))
@@ -453,6 +552,10 @@ func (sm *SessionManager) finishClose(name string, pending *sessionTransition, s
 	pending.err = sm.cleanupErrorLocked(name)
 	delete(sm.closing, name)
 	close(pending.done)
+	sm.mu.Unlock()
+	if session != nil && session.Client != nil {
+		sm.logSessionClose(name, reason, err, idle, gaps)
+	}
 }
 
 func (sm *SessionManager) cleanupErrorLocked(name string) error {
@@ -475,7 +578,7 @@ func (sm *SessionManager) CloseSessionForServer(serverName string, serverID uint
 
 	sm.mu.Lock()
 	if session := sm.sessions[serverName]; session != nil && matches(session.ServerID, session.ServerCreatedAt) {
-		pending, err := sm.scheduleCloseLocked(serverName, session)
+		pending, err := sm.scheduleCloseLocked(serverName, session, sessionRetired)
 		sm.mu.Unlock()
 		if pending != nil {
 			return pending.waitForClose(context.Background())
@@ -498,18 +601,13 @@ func (sm *SessionManager) CloseSessionForServer(serverName string, serverID uint
 	return sm.cleanupErrorLocked(serverName)
 }
 
-func (sm *SessionManager) InvalidateSession(serverName string, reason string) error {
-	log.Printf("[SessionManager] Invalidating unhealthy session for server %q: %s", serverName, reason)
-	return sm.CloseSession(serverName)
+func (sm *SessionManager) InvalidateSession(serverName string, _ string) error {
+	return sm.closeSessionWithReason(context.Background(), serverName, sessionInvalidated, nil)
 }
 
-func (sm *SessionManager) InvalidateSessionIfMatch(serverName string, failingClient *client.Client, reason string) error {
-	return sm.closeSession(context.Background(), serverName, func(session *ManagedSession) bool {
-		if session.Client != failingClient {
-			return false
-		}
-		log.Printf("[SessionManager] Invalidating unhealthy session for server %q: %s", serverName, reason)
-		return true
+func (sm *SessionManager) InvalidateSessionIfMatch(serverName string, failingClient *client.Client, _ string) error {
+	return sm.closeSessionWithReason(context.Background(), serverName, sessionInvalidated, func(session *ManagedSession) bool {
+		return session.Client == failingClient
 	})
 }
 
@@ -537,7 +635,7 @@ func (sm *SessionManager) closeAllSessions(ctx context.Context) error {
 	retirements := make(map[string]*sessionTransition, len(names))
 	var err error
 	for name := range names {
-		pending, closeErr := sm.scheduleCloseLocked(name, nil)
+		pending, closeErr := sm.scheduleCloseLocked(name, nil, sessionRetired)
 		if closeErr != nil {
 			err = errors.Join(err, fmt.Errorf("close session for server %q: %w", name, closeErr))
 		}
@@ -624,7 +722,7 @@ func (sm *SessionManager) cleanupIdleSessions() {
 	}
 	sm.mu.RUnlock()
 	for _, name := range expired {
-		_ = sm.closeSession(context.Background(), name, func(s *ManagedSession) bool {
+		_ = sm.closeSessionWithReason(context.Background(), name, sessionExpired, func(s *ManagedSession) bool {
 			return s.inFlight == 0 && len(sm.starts[name]) == 0 && now.Sub(s.LastUsedAt) > threshold
 		})
 	}
