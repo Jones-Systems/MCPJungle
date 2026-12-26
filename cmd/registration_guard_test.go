@@ -4,6 +4,7 @@ package cmd
 
 import (
 	"context"
+	"database/sql"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -79,7 +80,7 @@ func TestRegistrationGuardDiskURIAliases(t *testing.T) {
 		t.Fatalf("relative disk URI did not acquire a guard: %v", err)
 	}
 	defer guard.close()
-	conn, err := db.NewDBConnection("", firstURI)
+	conn, err := openRegistrationDatabase("", firstURI, guard)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,6 +158,55 @@ func TestRegistrationGuardVerifiesOpenedDatabase(t *testing.T) {
 	}
 }
 
+func TestRegistrationGuardRejectsSwappedOpenBeforeWritingPragmas(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "gateway.db")
+	original := filepath.Join(root, "original.db")
+	replacement := filepath.Join(root, "replacement.db")
+	guard, err := acquireRegistrationGuard("", path)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = guard.close() })
+	other, err := sql.Open("sqlite", replacement)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = other.Close() })
+	_, err = other.Exec("CREATE TABLE fixture (id INTEGER)")
+	require.NoError(t, err)
+	require.NoError(t, other.Close())
+	before, err := os.ReadFile(replacement)
+	require.NoError(t, err)
+
+	checks := 0
+	verify := func(filename string) error {
+		checks++
+		if checks == 2 {
+			// Restore the pathname before the second path check. Only the open handle reveals the swap.
+			require.NoError(t, os.Rename(path, replacement))
+			require.NoError(t, os.Rename(original, path))
+		}
+		require.NoError(t, guard.verify(filename))
+		if checks == 1 {
+			require.NoError(t, os.Rename(path, original))
+			require.NoError(t, os.Rename(replacement, path))
+		}
+		return nil
+	}
+	conn, err := db.NewGuardedSQLiteConnection(path+"?_pragma=user_version(42)", guard.file, verify)
+	if conn != nil {
+		pool, poolErr := conn.DB()
+		require.NoError(t, poolErr)
+		t.Cleanup(func() { _ = pool.Close() })
+	}
+	require.ErrorContains(t, err, "registration database identity changed")
+	require.Equal(t, 2, checks)
+	after, err := os.ReadFile(replacement)
+	require.NoError(t, err)
+	require.Equal(t, before, after)
+	for _, suffix := range []string{"-journal", "-wal", "-shm"} {
+		_, err := os.Stat(path + suffix)
+		require.ErrorIs(t, err, os.ErrNotExist)
+	}
+}
+
 func TestRegistrationGuardRejectsRetargetedDatabase(t *testing.T) {
 	root := t.TempDir()
 	alias := filepath.Join(root, "active.db")
@@ -219,4 +269,44 @@ func TestRegistrationGuardRejectsRetargetedDatabase(t *testing.T) {
 
 	pool.SetMaxIdleConns(0)
 	require.ErrorContains(t, pool.PingContext(ctx), "registration database identity changed")
+}
+
+func TestRegistrationGuardRejectsReadOnlyReconnect(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "gateway.db")
+	guard, err := acquireRegistrationGuard("", path)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = guard.close() })
+	conn, err := openRegistrationDatabase("", path, guard)
+	require.NoError(t, err)
+	pool, err := conn.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = pool.Close() })
+	require.NoError(t, migrations.Migrate(conn))
+	require.NoError(t, verifyRegistrationDatabase(guard, conn))
+	svc, err := mcp.NewMCPService(&mcp.ServiceConfig{
+		DB:                         conn,
+		RegistrationWriterVerifier: registrationDatabaseVerifier(guard, conn),
+		McpProxyServer:             server.NewMCPServer("fixture", "1"),
+		SseMcpProxyServer:          server.NewMCPServer("fixture-sse", "1"),
+		SessionManager:             mcp.NewSessionManager(&mcp.SessionManagerConfig{DB: conn, IdleTimeoutSec: 0}),
+	})
+	require.NoError(t, err)
+	t.Cleanup(svc.Shutdown)
+	require.True(t, svc.RegistrationContractAvailable())
+
+	pool.SetMaxIdleConns(0)
+	pool.SetMaxIdleConns(1)
+	require.NoError(t, os.Chmod(path, 0444))
+	if file, err := os.OpenFile(path, os.O_RDWR, 0); err == nil {
+		_ = file.Close()
+		t.Skip("test user can reopen a 0444 database for writing")
+	} else {
+		require.ErrorIs(t, err, os.ErrPermission)
+	}
+	require.ErrorContains(t, verifyRegistrationDatabase(guard, conn), "read-only")
+	require.False(t, svc.RegistrationContractAvailable())
+	require.ErrorContains(t, pool.PingContext(context.Background()), "read-only")
+
+	require.NoError(t, os.Chmod(path, 0600))
+	require.True(t, svc.RegistrationContractAvailable())
 }

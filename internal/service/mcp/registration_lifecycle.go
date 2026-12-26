@@ -49,12 +49,15 @@ type registrationCoordinator struct {
 
 	// Sessions proved closed in this process whose database update has yet to commit.
 	closedForDelete map[string]bool
+	// Names whose pending marker may remain after cancellation before Client.Close.
+	closeNotStarted map[string]struct{}
 }
 
 func newRegistrationCoordinator(c *ServiceConfig) *registrationCoordinator {
 	r := &registrationCoordinator{
 		gate: make(chan struct{}, 1), createSlot: make(chan struct{}, 1),
 		workers: map[string]*registrationWorker{}, deleting: map[string]bool{}, closedForDelete: map[string]bool{},
+		closeNotStarted: map[string]struct{}{},
 	}
 	r.gate <- struct{}{}
 	r.createSlot <- struct{}{}
@@ -476,7 +479,8 @@ func (m *MCPService) fenceRegistration(ctx context.Context, name, definition str
 		return nil, conflict("definition_mismatch")
 	}
 	w := r.workers[name]
-	if row != nil && row.CleanupPending && !registrationDBCleanupOnly(row) {
+	_, closeNotStarted := r.closeNotStarted[name]
+	if row != nil && row.CleanupPending && !registrationDBCleanupOnly(row) && !closeNotStarted {
 		if _, closed := r.closedForDelete[name]; !closed {
 			if w != nil {
 				return w, nil
@@ -520,9 +524,18 @@ func (m *MCPService) fenceRegistration(ctx context.Context, name, definition str
 		if err = m.db.WithContext(ctx).Create(row).Error; err != nil {
 			return nil, err
 		}
-	} else if fingerprint := registrationDefinitionFingerprint(row.Definition); !row.Fenced || fingerprint != row.Definition {
-		if err = m.db.WithContext(ctx).Model(row).Updates(map[string]any{"fenced": true, "definition": fingerprint}).Error; err != nil {
-			return nil, err
+	}
+	if err := m.fenceRegistrationRow(ctx, row, w); err != nil {
+		return nil, err
+	}
+	return w, nil
+}
+
+// The registration gate protects the durable fence and catalog removal.
+func (m *MCPService) fenceRegistrationRow(ctx context.Context, row *model.RegistrationLifecycle, w *registrationWorker) error {
+	if fingerprint := registrationDefinitionFingerprint(row.Definition); !row.Fenced || fingerprint != row.Definition {
+		if err := m.updateRegistrationLifecycle(ctx, row, map[string]any{"fenced": true, "definition": fingerprint}); err != nil {
+			return err
 		}
 	}
 	if w != nil {
@@ -531,18 +544,18 @@ func (m *MCPService) fenceRegistration(ctx context.Context, name, definition str
 	// Group catalogs consume deletion callbacks, while global listing also has a readiness filter.
 	if row.ServerID != 0 {
 		var tools []model.Tool
-		if err = m.db.WithContext(ctx).Where("server_id = ?", row.ServerID).Find(&tools).Error; err != nil {
-			return nil, err
+		if err := m.db.WithContext(ctx).Where("server_id = ?", row.ServerID).Find(&tools).Error; err != nil {
+			return err
 		}
 		names := make([]string, len(tools))
 		for i, tool := range tools {
-			names[i] = mergeServerToolNames(name, tool.Name)
+			names[i] = mergeServerToolNames(row.Name, tool.Name)
 		}
 		m.mcpProxyServer.DeleteTools(names...)
 		m.deleteToolInstances(names...)
 		m.notifyToolDeletion(names...)
 	}
-	return w, nil
+	return nil
 }
 
 func (m *MCPService) DeregisterMcpServerContext(ctx context.Context, name string) error {
@@ -637,8 +650,25 @@ func (m *MCPService) updateRegistrationLifecycle(ctx context.Context, row *model
 	return m.db.WithContext(ctx).Model(row).Updates(updates).Error
 }
 
+func (m *MCPService) restoreUnstartedRegistrationClose(ctx context.Context, row *model.RegistrationLifecycle) error {
+	r := m.registration
+	if _, ok := r.closeNotStarted[row.Name]; !ok {
+		return nil
+	}
+	if row.CleanupPending {
+		if err := m.updateRegistrationLifecycle(ctx, row, map[string]any{"cleanup_pending": false}); err != nil {
+			return fmt.Errorf("restore registration cleanup retry: %w", err)
+		}
+	}
+	delete(r.closeNotStarted, row.Name)
+	return nil
+}
+
 // The registration gate is held for the close and both durable transitions.
 func (m *MCPService) closeFencedRegistrationSession(ctx context.Context, row *model.RegistrationLifecycle, deleting bool) error {
+	if err := m.restoreUnstartedRegistrationClose(ctx, row); err != nil {
+		return err
+	}
 	if registrationRetired(row) {
 		return nil
 	}
@@ -667,10 +697,11 @@ func (m *MCPService) closeFencedRegistrationSession(ctx context.Context, row *mo
 				m.retainCleanupFailure(row.Name, err)
 			} else if err == ctx.Err() {
 				// An unwrapped context error is returned before Client.Close is called.
+				r.closeNotStarted[row.Name] = struct{}{}
 				recordCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
-				if restoreErr := m.updateRegistrationLifecycle(recordCtx, row, map[string]any{"cleanup_pending": false}); restoreErr != nil {
-					return errors.Join(err, fmt.Errorf("restore registration cleanup retry: %w", restoreErr))
+				if restoreErr := m.restoreUnstartedRegistrationClose(recordCtx, row); restoreErr != nil {
+					return errors.Join(err, restoreErr)
 				}
 			}
 			return err
@@ -844,13 +875,16 @@ func (m *MCPService) reconcileRegistrations() error {
 	}
 	for i := range rows {
 		row := &rows[i]
-		if row.CleanupPending || registrationRetired(row) || registrationDBCleanupOnly(row) || (row.State == "ready" && row.Fenced) {
-			// Pending cleanup is classified by the persisted close state when DELETE is retried.
-			if fingerprint := registrationDefinitionFingerprint(row.Definition); row.Fenced && fingerprint != row.Definition {
+		if registrationRetired(row) {
+			if fingerprint := registrationDefinitionFingerprint(row.Definition); fingerprint != row.Definition {
 				if err := m.updateRegistrationLifecycle(context.Background(), row, map[string]any{"definition": fingerprint}); err != nil {
 					return err
 				}
 			}
+			continue
+		}
+		// Pending cleanup is classified by the persisted close state when DELETE is retried.
+		if row.CleanupPending || registrationDBCleanupOnly(row) || (row.State == "ready" && row.Fenced) {
 			continue
 		}
 		if row.State == "ready" {
@@ -968,6 +1002,11 @@ func (m *MCPService) deregisterLegacyCoordinated(ctx context.Context, name strin
 			return err
 		}
 		if row != nil {
+			if !row.Fenced && !row.CleanupPending {
+				if err := m.fenceRegistrationRow(ctx, row, nil); err != nil {
+					return err
+				}
+			}
 			return m.deleteFencedRegistration(ctx, row)
 		}
 	}

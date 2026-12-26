@@ -61,6 +61,7 @@ func NewDBConnection(dsn string, sqliteDBPath string) (*gorm.DB, error) {
 		if err != nil {
 			return nil, err
 		}
+		source.options["_pragma"] = source.pragmas()
 		log.Printf("[db] Using sqlite database at %s", source.filename)
 		dialector = sqlite.Open(source.dsn())
 	} else {

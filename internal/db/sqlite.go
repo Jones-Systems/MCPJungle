@@ -1,18 +1,12 @@
 package db
 
 import (
-	"context"
-	"database/sql"
-	"database/sql/driver"
 	"fmt"
-	"log"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 
-	gosqlite "github.com/glebarez/go-sqlite"
-	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 )
 
@@ -98,10 +92,11 @@ func (s sqliteSource) dsn() string {
 		}
 		filename = prefix + u.EscapedPath()
 	}
-	for _, pragma := range []string{"busy_timeout(5000)", "journal_mode(WAL)", "synchronous(FULL)"} {
-		s.options.Add("_pragma", pragma)
-	}
 	return filename + "?" + s.options.Encode()
+}
+
+func (s sqliteSource) pragmas() []string {
+	return append(s.options["_pragma"], "busy_timeout(5000)", "journal_mode(WAL)", "synchronous(FULL)")
 }
 
 func (s sqliteSource) requireWritable() error {
@@ -129,66 +124,6 @@ func SQLiteDatabaseFile(configuredPath string) (path string, create bool, err er
 	}
 	mode := source.options.Get("mode")
 	return source.filename, mode == "" || mode == "rwc", nil
-}
-
-// NewGuardedSQLiteConnection opens the existing file held by the lifetime writer guard.
-func NewGuardedSQLiteConnection(configuredPath string, verifyFile func(string) error) (*gorm.DB, error) {
-	source, err := parseSQLiteSource(configuredPath)
-	if err != nil {
-		return nil, err
-	}
-	if err := source.requireWritable(); err != nil {
-		return nil, err
-	}
-	if source.inMemory() || verifyFile == nil {
-		return nil, fmt.Errorf("registration writer guard requires an on-disk SQLite database")
-	}
-	filename, err := filepath.EvalSymlinks(source.filename)
-	if err != nil {
-		return nil, fmt.Errorf("resolve guarded SQLite database: %w", err)
-	}
-	source.filename = filename
-	// The guard already opened the file. A later connection must never recreate it.
-	source.options.Set("mode", "rw")
-	pool := sql.OpenDB(&guardedSQLiteConnector{filename: filename, dsn: source.dsn(), verifyFile: verifyFile})
-	pool.SetMaxOpenConns(1)
-	pool.SetMaxIdleConns(1)
-	pool.SetConnMaxIdleTime(0)
-	pool.SetConnMaxLifetime(0)
-	log.Printf("[db] Using sqlite database at %s", filename)
-	conn, err := openDB(&sqlite.Dialector{Conn: pool})
-	if err != nil {
-		_ = pool.Close()
-		return nil, err
-	}
-	return conn, nil
-}
-
-type guardedSQLiteConnector struct {
-	filename   string
-	dsn        string
-	verifyFile func(string) error
-}
-
-func (c *guardedSQLiteConnector) Driver() driver.Driver { return &gosqlite.Driver{} }
-
-func (c *guardedSQLiteConnector) Connect(ctx context.Context) (driver.Conn, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	// database/sql can discard a connection after a canceled transaction even without a lifetime limit.
-	if err := c.verifyFile(c.filename); err != nil {
-		return nil, err
-	}
-	conn, err := c.Driver().Open(c.dsn)
-	if err != nil {
-		return nil, err
-	}
-	if err := c.verifyFile(c.filename); err != nil {
-		_ = conn.Close()
-		return nil, err
-	}
-	return conn, nil
 }
 
 // SQLiteMainFile reports the main filename from the open connection. SQLite leaves it empty for memory databases.

@@ -5,7 +5,9 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/mark3labs/mcp-go/client"
 	"github.com/mcpjungle/mcpjungle/internal/model"
@@ -152,6 +154,108 @@ func TestRegistrationClosureProofWriteFailure(t *testing.T) {
 	require.Equal(t, "absent", outcome)
 }
 
+func TestRegistrationRetriesPreCloseCancellationAfterMarkerRollbackFails(t *testing.T) {
+	for _, operation := range []string{"resolve", "deregister"} {
+		t.Run(operation, func(t *testing.T) {
+			m, input, fixture := registrationSessionCleanupFixture(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			require.NoError(t, m.db.Exec(`CREATE TRIGGER reject_marker_rollback BEFORE UPDATE OF cleanup_pending ON registration_lifecycles
+				WHEN OLD.cleanup_pending AND NOT NEW.cleanup_pending BEGIN SELECT RAISE(ABORT, 'fixture marker rollback failed'); END`).Error)
+			const callback = "fixture:cancel_after_pending_marker"
+			markedPending := false
+			require.NoError(t, m.db.Callback().Update().After("gorm:commit_or_rollback_transaction").Register(callback, func(tx *gorm.DB) {
+				updates, _ := tx.Statement.Dest.(map[string]any)
+				if tx.Error == nil && updates["cleanup_pending"] == true && !markedPending {
+					markedPending = true
+					cancel()
+				}
+			}))
+			t.Cleanup(func() { _ = m.db.Callback().Update().Remove(callback) })
+
+			err := registrationSessionCleanupCall(m, ctx, input, operation)
+			require.ErrorIs(t, err, context.Canceled)
+			require.ErrorContains(t, err, "fixture marker rollback failed")
+			require.Zero(t, fixture.closeCalls)
+			require.True(t, m.sessionManager.HasSession(input.Name))
+			row, err := m.lifecycle(context.Background(), input.Name)
+			require.NoError(t, err)
+			require.NotNil(t, row)
+			require.True(t, row.Fenced && row.CleanupPending)
+			require.NoError(t, m.db.Exec("DROP TRIGGER reject_marker_rollback").Error)
+
+			restarted := registrationServiceForDB(t, m.db)
+			t.Cleanup(restarted.Shutdown)
+			assertRegistrationConflict(t, registrationSessionCleanupCall(restarted, context.Background(), input, operation), "cleanup_pending")
+
+			require.NoError(t, registrationSessionCleanupCall(m, context.Background(), input, operation))
+			require.Equal(t, 1, fixture.closeCalls)
+			row, err = m.lifecycle(context.Background(), input.Name)
+			require.NoError(t, err)
+			require.NotNil(t, row)
+			require.True(t, row.Fenced)
+			require.False(t, row.CleanupPending)
+			require.NoError(t, m.DeregisterMcpServerContext(context.Background(), input.Name))
+			require.Equal(t, 1, fixture.closeCalls)
+		})
+	}
+}
+
+func TestRegistrationDeleteFencesManagedRowCommittedAfterLookup(t *testing.T) {
+	m, db := registrationService(t)
+	s, _ := registrationFixture(t, "commit-during-delete", nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	lookupDone, resume := make(chan struct{}), make(chan struct{})
+	resumeDelete := sync.OnceFunc(func() { close(resume) })
+	const callback = "fixture:pause_after_missing_lifecycle_lookup"
+	require.NoError(t, db.Callback().Query().After("gorm:query").Register(callback, func(tx *gorm.DB) {
+		if tx.Statement.Context == ctx && tx.Statement.Schema != nil && tx.Statement.Schema.Name == "RegistrationLifecycle" && errors.Is(tx.Error, gorm.ErrRecordNotFound) {
+			close(lookupDone)
+			<-resume
+		}
+	}))
+	t.Cleanup(func() { _ = db.Callback().Query().Remove(callback) })
+	result, done := make(chan error, 1), make(chan struct{})
+	go func() {
+		defer close(done)
+		result <- m.DeregisterMcpServerContext(ctx, s.Name)
+	}()
+	defer func() { resumeDelete(); <-done }()
+	select {
+	case <-lookupDone:
+	case err := <-result:
+		t.Fatalf("DELETE did not pause after the missing row: %v", err)
+	case <-ctx.Done():
+		t.Fatal("DELETE never reached the lookup")
+	}
+
+	require.NoError(t, m.RegisterManagedMcpServer(ctx, registrationInputFor(t, s), s))
+	toolName := mergeServerToolNames(s.Name, "echo")
+	require.NotNil(t, m.mcpProxyServer.GetTool(toolName))
+	fixture := &registrationFixtureTransport{}
+	m.sessionManager.mu.Lock()
+	m.sessionManager.sessions[s.Name] = &ManagedSession{ServerName: s.Name, Client: client.NewClient(fixture)}
+	m.sessionManager.mu.Unlock()
+	removedBeforeClose := false
+	m.toolDeletionCallback = func(names ...string) {
+		for _, name := range names {
+			if name == toolName && fixture.closeCalls == 0 {
+				removedBeforeClose = true
+			}
+		}
+	}
+	resumeDelete()
+	require.NoError(t, <-result)
+	require.Equal(t, 1, fixture.closeCalls)
+	require.True(t, removedBeforeClose)
+	require.Nil(t, m.mcpProxyServer.GetTool(toolName))
+	row, err := m.lifecycle(ctx, s.Name)
+	require.NoError(t, err)
+	require.NotNil(t, row)
+	require.True(t, registrationRetired(row))
+}
+
 func TestRegistrationRetirementReplacesDefinition(t *testing.T) {
 	m, db := registrationService(t)
 	ctx := context.Background()
@@ -205,4 +309,26 @@ func TestRegistrationStartupSkipsRetiredCleanup(t *testing.T) {
 	require.NotNil(t, current)
 	legacy.Definition = fingerprint
 	require.Equal(t, legacy, *current)
+}
+
+func TestRegistrationStartupLeavesFencedPendingLegacyDefinitionUntouched(t *testing.T) {
+	_, db := registrationService(t)
+	ctx := context.Background()
+	s, _ := registrationFixture(t, "legacy-pending", nil)
+	input := registrationInputFor(t, s)
+	definition, err := NormalizeRegistration(input)
+	require.NoError(t, err)
+	legacy := model.RegistrationLifecycle{Name: s.Name, Definition: definition, Fenced: true, State: "reserved", CleanupPending: true}
+	require.NoError(t, db.Create(&legacy).Error)
+	require.NoError(t, db.Exec(`CREATE TRIGGER reject_pending_backfill BEFORE UPDATE ON registration_lifecycles
+		WHEN OLD.name = 'legacy-pending' BEGIN SELECT RAISE(ABORT, 'startup rewrote a pending registration'); END`).Error)
+
+	restarted := registrationServiceForDB(t, db)
+	t.Cleanup(restarted.Shutdown)
+	current, err := restarted.lifecycle(ctx, legacy.Name)
+	require.NoError(t, err)
+	require.Equal(t, &legacy, current)
+	require.True(t, restarted.RegistrationContractAvailable())
+	_, err = restarted.ResolveRegistration(ctx, legacy.Name, input)
+	assertRegistrationConflict(t, err, "cleanup_pending")
 }

@@ -10,8 +10,6 @@ import (
 	"github.com/mcpjungle/mcpjungle/internal/db"
 )
 
-type registrationGuard struct{ file *os.File }
-
 // The lock is on the database inode, so symlink and hard-link aliases share a writer gate.
 func acquireRegistrationGuard(dsn, path string) (*registrationGuard, error) {
 	if dsn != "" {
