@@ -397,42 +397,6 @@ func (m *MCPService) registerServerTools(ctx context.Context, s *model.McpServer
 	})
 }
 
-// deregisterServerTools deletes all tools that belong to an MCP server from the DB.
-// It also removes the tools from the MCP proxy server.
-func (m *MCPService) deregisterServerTools(s *model.McpServer) error {
-	// load all tools for the server from the DB so we can delete them from the MCP proxy
-	tools, err := m.ListToolsByServer(s.Name)
-	if err != nil {
-		return fmt.Errorf("failed to list tools for server %s: %w", s.Name, err)
-	}
-
-	// now it's safe to delete the server's tools from the DB
-	result := m.db.Unscoped().Where("server_id = ?", s.ID).Delete(&model.Tool{})
-	if result.Error != nil {
-		return fmt.Errorf("failed to delete tools for server %s: %w", s.Name, result.Error)
-	}
-
-	// delete tools from MCP proxy server
-	toolNames := make([]string, len(tools))
-	for i, tool := range tools {
-		toolNames[i] = tool.Name
-	}
-
-	if s.Transport == types.TransportSSE {
-		m.sseMcpProxyServer.DeleteTools(toolNames...)
-	} else {
-		m.mcpProxyServer.DeleteTools(toolNames...)
-	}
-
-	// delete tools from Tool instance tracker
-	m.deleteToolInstances(toolNames...)
-
-	// notify any registered callbacks about the tool deletion
-	m.notifyToolDeletion(toolNames...)
-
-	return nil
-}
-
 // addToolInstance adds a tool instance to the in-memory tool instance tracker.
 // This method does not check for duplicates.
 // If a tool with the same name already exists, it is overwritten.

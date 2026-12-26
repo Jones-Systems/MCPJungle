@@ -17,6 +17,7 @@ import (
 	mcpgotransport "github.com/mark3labs/mcp-go/client/transport"
 	protocol "github.com/mark3labs/mcp-go/mcp"
 	"github.com/mcpjungle/mcpjungle/internal/model"
+	"github.com/mcpjungle/mcpjungle/pkg/apierrors"
 	"github.com/mcpjungle/mcpjungle/pkg/types"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -144,8 +145,12 @@ func upstreamRegistrationTransaction(db *gorm.DB, name string, update func(*gorm
 	hash := fnv.New64a()
 	_, _ = hash.Write([]byte("mcpjungle/upstream-registration/" + name))
 	return db.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Exec("SELECT pg_advisory_xact_lock(?)", int64(hash.Sum64())).Error; err != nil {
+		var locked bool
+		if err := tx.Raw("SELECT pg_try_advisory_xact_lock(?)", int64(hash.Sum64())).Scan(&locked).Error; err != nil {
 			return fmt.Errorf("failed to lock upstream registration name: %w", err)
+		}
+		if !locked {
+			return conflict("registration_inflight")
 		}
 		return update(tx)
 	}, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
@@ -354,9 +359,25 @@ func (m *MCPService) finishUpstreamRegistration(ctx context.Context, server *mod
 			worker.holdsCreateSlot = false
 			m.registration.createSlot <- struct{}{}
 		}
-		m.sessionManager.CloseSession(server.Name)
+		retireReplacedUpstreamSession(m.sessionManager, previous, func(name string) {
+			m.sessionManager.CloseSession(name)
+		})
 	}
 	return nil
+}
+
+type generationSessionCloser interface {
+	CloseSessionForServer(serverName string, serverID uint, createdAt time.Time) error
+}
+
+func retireReplacedUpstreamSession(manager any, previous *model.McpServer, closeByName func(string)) {
+	if closer, ok := manager.(generationSessionCloser); ok {
+		if err := closer.CloseSessionForServer(previous.Name, previous.ID, previous.CreatedAt); err != nil {
+			log.Printf("[WARN] failed to close replaced session for server %s: %v", previous.Name, err)
+		}
+		return
+	}
+	closeByName(previous.Name)
 }
 
 type upstreamCatalog struct {
@@ -434,6 +455,42 @@ func (catalog *upstreamCatalog) save(tx *gorm.DB, server *model.McpServer) error
 
 type upstreamCatalogNames struct {
 	tools, prompts, resourceURIs []string
+}
+
+func (m *MCPService) removeLegacyRegistration(ctx context.Context, name string) error {
+	var server *model.McpServer
+	var removed upstreamCatalogNames
+	err := upstreamRegistrationTransaction(m.db.WithContext(ctx), name, func(tx *gorm.DB) error {
+		var err error
+		server, err = findUpstreamRegistration(tx, name)
+		if err != nil {
+			return err
+		}
+		if server == nil || server.DeletedAt.Valid {
+			return fmt.Errorf("MCP server %s not found: %w", name, apierrors.ErrNotFound)
+		}
+
+		// Promotion also takes the pending attempt before changing the server row.
+		attempts := tx.Where("server_name = ?", name)
+		if err := consumeOAuthSessions(tx, attempts, OAuthSessionCancelled, time.Now()); err != nil {
+			return err
+		}
+		removed, err = removeUpstreamCatalog(tx, server)
+		if err != nil {
+			return err
+		}
+
+		// This name can also hold an unusable pre-upgrade token with no binding.
+		return tx.Unscoped().Where("server_name = ?", name).
+			Where("(server_id = ? AND server_created_at = ?) OR (server_id = 0 AND upstream_url = '')",
+				server.ID, server.CreatedAt).
+			Delete(&model.UpstreamOAuthToken{}).Error
+	})
+	if err != nil {
+		return err
+	}
+	m.unpublishUpstreamCatalog(server, removed)
+	return nil
 }
 
 func removeUpstreamCatalog(tx *gorm.DB, server *model.McpServer) (upstreamCatalogNames, error) {

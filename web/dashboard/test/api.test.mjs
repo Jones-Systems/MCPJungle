@@ -13,10 +13,10 @@ test("cancels only the selected OAuth attempt", async (t) => {
   assert.equal(request.method, "DELETE");
 });
 
-test("reports a failed OAuth cancellation", async (t) => {
+test("preserves the HTTP status and message of a failed OAuth cancellation", async (t) => {
   t.mock.method(globalThis, "fetch", async () => Response.json({ error: "Cancellation failed" }, { status: 500 }));
 
-  await assert.rejects(api.cancelOAuthSession("stateful-1"), { message: "Cancellation failed" });
+  await assert.rejects(api.cancelOAuthSession("stateful-1"), { message: "Cancellation failed", status: 500 });
 });
 
 for (const { toggle, path, name, enabled } of [

@@ -107,8 +107,11 @@ func upstreamOAuthCredentialsForServer(ctx context.Context, db *gorm.DB, server 
 	}
 	// A pre-upgrade attempt could store credentials for a different URL under
 	// this name. Only a verified target and generation can reuse credentials.
-	if record.Transport != server.Transport || record.UpstreamURL == "" || record.ServerID == 0 ||
-		record.ServerID != server.ID || record.ServerCreatedAt == nil || !record.ServerCreatedAt.Equal(server.CreatedAt) {
+	if record.UpstreamURL == "" || record.ServerID == 0 || record.ServerCreatedAt == nil {
+		return nil, fmt.Errorf("upstream OAuth credentials for server %q require reauthorization after upgrade. Re-register with mcpjungle register --force: %w",
+			server.Name, apierrors.ErrUpstreamOAuthRequired)
+	}
+	if record.Transport != server.Transport || record.ServerID != server.ID || !record.ServerCreatedAt.Equal(server.CreatedAt) {
 		return nil, nil
 	}
 	target, err := upstreamOAuthURL(server)
@@ -639,7 +642,11 @@ func (m *MCPService) GetUpstreamOAuthToken(serverName string) (*model.UpstreamOA
 // GetUpstreamOAuthCredentialsForServer matches exported client metadata to the
 // same registration snapshot that supplied the upstream configuration.
 func (m *MCPService) GetUpstreamOAuthCredentialsForServer(ctx context.Context, server *model.McpServer) (*model.UpstreamOAuthToken, error) {
-	return upstreamOAuthCredentialsForServer(ctx, m.db, server)
+	record, err := upstreamOAuthCredentialsForServer(ctx, m.db, server)
+	if errors.Is(err, apierrors.ErrUpstreamOAuthRequired) {
+		return nil, nil
+	}
+	return record, err
 }
 
 // getStoredUpstreamOAuthToken loads the stored upstream OAuth token record for a server.
@@ -652,33 +659,4 @@ func getStoredUpstreamOAuthToken(db *gorm.DB, serverName string) (*model.Upstrea
 		return nil, err
 	}
 	return &record, nil
-}
-
-func (m *MCPService) deleteLegacyServerOAuthState(server *model.McpServer) error {
-	return upstreamRegistrationTransaction(m.db, server.Name, func(tx *gorm.DB) error {
-		// Promotion also takes the pending attempt before changing the server row.
-		attempts := tx.Where("server_name = ?", server.Name)
-		if err := consumeOAuthSessions(tx, attempts, OAuthSessionCancelled, time.Now()); err != nil {
-			return err
-		}
-
-		row := tx.Unscoped().Where("id = ? AND name = ?", server.ID, server.Name)
-		if !server.CreatedAt.IsZero() {
-			row = row.Where("created_at = ?", server.CreatedAt)
-		}
-		deleted := row.Delete(&model.McpServer{})
-		if deleted.Error != nil {
-			return deleted.Error
-		}
-		if deleted.RowsAffected != 1 {
-			return conflict("definition_mismatch")
-		}
-
-		// The deleted generation can also have an unusable pre-upgrade token
-		// with no generation binding, which is safe to remove after this check.
-		return tx.Unscoped().Where("server_name = ?", server.Name).
-			Where("(server_id = ? AND server_created_at = ?) OR (server_id = 0 AND upstream_url = '')",
-				server.ID, server.CreatedAt).
-			Delete(&model.UpstreamOAuthToken{}).Error
-	})
 }

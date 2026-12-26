@@ -133,32 +133,9 @@ func (m *MCPService) DeregisterMcpServer(name string) error {
 }
 
 func (m *MCPService) deregisterLegacyMcpServer(name string) error {
-	s, err := m.GetMcpServer(name)
-	if err != nil {
-		return fmt.Errorf("failed to get MCP server %s from DB: %w", name, err)
-	}
-	if err := m.deregisterServerTools(s); err != nil {
-		return fmt.Errorf(
-			"failed to deregister tools for server %s, cannot proceed with server deregistration: %w",
-			name,
-			err,
-		)
-	}
-	if err := m.deregisterServerPrompts(s); err != nil {
-		return fmt.Errorf(
-			"failed to deregister prompts for server %s, cannot proceed with server deregistration: %w",
-			name,
-			err,
-		)
-	}
-	if err := m.deregisterServerResources(s); err != nil {
-		return fmt.Errorf(
-			"failed to deregister resources for server %s, cannot proceed with server deregistration: %w",
-			name,
-			err,
-		)
-	}
-	if err := m.deleteLegacyServerOAuthState(s); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), RegistrationResolveDeadline)
+	defer cancel()
+	if err := m.removeLegacyRegistration(ctx, name); err != nil {
 		return fmt.Errorf("failed to deregister server %s: %w", name, err)
 	}
 

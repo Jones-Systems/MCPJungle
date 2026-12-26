@@ -400,6 +400,9 @@ The config file format for registering a Streamable HTTP-based MCP server is:
 }
 ```
 
+> [!IMPORTANT]
+> After upgrading, upstream OAuth credentials saved without a verified server binding require reauthorization. Run `mcpjungle register --force -c ./server.json` with the existing server configuration and complete the browser approval.
+
 ### Registering STDIO-based servers
 
 Here's an example configuration file (let's call it `filesystem.json`) for a MCP server that uses the STDIO transport:

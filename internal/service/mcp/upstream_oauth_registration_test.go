@@ -136,17 +136,22 @@ func TestUpstreamRegistrationPostgresNameLock(t *testing.T) {
 	require.NoError(t, err)
 	var lockedTx *sql.Tx
 	var keys []int64
+	lockAvailable := true
 	var lockError error
-	require.NoError(t, postgresDB.Callback().Raw().Replace("gorm:raw", func(tx *gorm.DB) {
+	require.NoError(t, postgresDB.Callback().Row().Before("gorm:row").Register("test:advisory_lock", func(tx *gorm.DB) {
 		require.IsType(t, (*sql.Tx)(nil), tx.Statement.ConnPool)
 		lockedTx = tx.Statement.ConnPool.(*sql.Tx)
-		require.Equal(t, "SELECT pg_advisory_xact_lock($1)", tx.Statement.SQL.String())
+		require.Equal(t, "SELECT pg_try_advisory_xact_lock($1)", tx.Statement.SQL.String())
 		require.Len(t, tx.Statement.Vars, 1)
 		require.IsType(t, int64(0), tx.Statement.Vars[0])
 		keys = append(keys, tx.Statement.Vars[0].(int64))
 		if lockError != nil {
 			_ = tx.AddError(lockError)
+			return
 		}
+		tx.Statement.SQL.Reset()
+		tx.Statement.SQL.WriteString("SELECT ?")
+		tx.Statement.Vars = []any{lockAvailable}
 	}))
 
 	for _, name := range []string{"todoist", "unrelated", "todoist"} {
@@ -161,12 +166,104 @@ func TestUpstreamRegistrationPostgresNameLock(t *testing.T) {
 	require.Equal(t, keys[0], keys[2])
 	require.NotEqual(t, keys[0], keys[1])
 
+	lockAvailable = false
+	err = upstreamRegistrationTransaction(postgresDB.WithContext(t.Context()), "todoist", func(*gorm.DB) error {
+		t.Fatal("registration ran despite a contended name lock")
+		return nil
+	})
+	assertRegistrationConflict(t, err, "registration_inflight")
+
 	lockError = errors.New("advisory lock failed")
 	err = upstreamRegistrationTransaction(postgresDB.WithContext(t.Context()), "todoist", func(*gorm.DB) error {
 		t.Fatal("registration ran without its name lock")
 		return nil
 	})
 	require.ErrorIs(t, err, lockError)
+}
+
+type generationSessionCloseFunc func(string, uint, time.Time) error
+
+func (close generationSessionCloseFunc) CloseSessionForServer(name string, id uint, createdAt time.Time) error {
+	return close(name, id, createdAt)
+}
+
+func TestOAuthReplacementRetiresOnlyPreviousGeneration(t *testing.T) {
+	previous := newOAuthHTTPServerModel(t, "https://old.example/mcp")
+	previous.ID = 23
+	previous.CreatedAt = time.Date(2026, time.December, 1, 9, 0, 0, 0, time.UTC)
+	var calls int
+	closer := generationSessionCloseFunc(func(name string, id uint, createdAt time.Time) error {
+		calls++
+		require.Equal(t, previous.Name, name)
+		require.Equal(t, previous.ID, id)
+		require.Equal(t, previous.CreatedAt, createdAt)
+		return errors.New("generation close failed")
+	})
+	retireReplacedUpstreamSession(closer, previous, func(string) { t.Fatal("name-wide close ran") })
+	require.Equal(t, 1, calls)
+}
+
+func TestOAuthDeregistrationRollsBackCatalogAndOAuthState(t *testing.T) {
+	db := setupTestDBForServerLifecycle(t)
+	server := newOAuthHTTPServerModel(t, "https://upstream.example/mcp")
+	require.NoError(t, db.Create(server).Error)
+	tool := createTestToolRecord(t, db, server, "echo", true)
+	prompt := createTestPromptRecord(t, db, server, "review", true)
+	resource := createTestResourceRecord(t, db, server, "resource://test/status", "status", true)
+	token := &model.UpstreamOAuthToken{
+		ServerName: server.Name, Transport: server.Transport, UpstreamURL: "https://upstream.example/mcp",
+		ServerID: server.ID, ServerCreatedAt: &server.CreatedAt, AccessToken: "existing-token",
+	}
+	require.NoError(t, db.Create(token).Error)
+	attempt := &model.UpstreamOAuthPendingSession{
+		ServerName: server.Name, Transport: server.Transport, SessionID: "pending-attempt", State: "state",
+		ServerInput: []byte(`{}`), ExpiresAt: time.Now().Add(time.Hour),
+	}
+	require.NoError(t, db.Create(attempt).Error)
+	service := newTestLifecycleService(t, db)
+	toolName := mergeServerToolNames(server.Name, tool.Name)
+	require.NotNil(t, service.mcpProxyServer.GetTool(toolName))
+
+	injected := errors.New("token deletion failed")
+	require.NoError(t, db.Callback().Delete().Before("gorm:delete").Register("test:fail_token_deletion", func(tx *gorm.DB) {
+		if _, ok := tx.Statement.Dest.(*model.UpstreamOAuthToken); ok {
+			_ = tx.AddError(injected)
+		}
+	}))
+	require.ErrorIs(t, service.DeregisterMcpServerContext(t.Context(), server.Name), injected)
+	for _, row := range []any{server, tool, prompt, resource, token, attempt} {
+		require.NoError(t, db.First(row).Error, "deregistration should preserve %T on rollback", row)
+	}
+	status, err := service.GetUpstreamOAuthSessionStatus(t.Context(), attempt.SessionID)
+	require.NoError(t, err)
+	require.Equal(t, OAuthSessionPending, status.Status)
+	require.NotNil(t, service.mcpProxyServer.GetTool(toolName))
+	_, tracked := service.GetToolInstance(toolName)
+	require.True(t, tracked)
+}
+
+func TestRuntimeRejectsUnboundLegacyOAuthCredentials(t *testing.T) {
+	db := setupTestDBForServerLifecycle(t)
+	service := newTestLifecycleService(t, db)
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	t.Cleanup(upstream.Close)
+	server := newOAuthHTTPServerModel(t, upstream.URL+"/mcp")
+	require.NoError(t, db.Create(server).Error)
+	require.NoError(t, db.Create(&model.UpstreamOAuthToken{
+		ServerName: server.Name, Transport: server.Transport, AccessToken: "legacy-token",
+	}).Error)
+
+	_, err := service.getSession(t.Context(), server)
+	require.ErrorIs(t, err, apierrors.ErrUpstreamOAuthRequired)
+	require.ErrorContains(t, err, "--force")
+	require.Zero(t, calls.Load())
+	credentials, err := service.GetUpstreamOAuthCredentialsForServer(t.Context(), server)
+	require.NoError(t, err)
+	require.Nil(t, credentials)
 }
 
 func TestOAuthNameRemainsReservedFromDiscoveryThroughCallback(t *testing.T) {
@@ -213,21 +310,26 @@ func TestOAuthNameRemainsReservedFromDiscoveryThroughCallback(t *testing.T) {
 func TestOAuthPromotionRollsBackServerCatalogAndLiveCredentials(t *testing.T) {
 	db := setupTestDBForServerLifecycle(t)
 	service := newTestLifecycleService(t, db)
+	oldUpstream := newMockOAuthUpstream(t)
+	oldURL := oldUpstream.server.URL + "/mcp"
 	upstream := newMockOAuthUpstream(t)
 	input := oauthRegistrationInput(upstream.server.URL)
-	original := newOAuthHTTPServerModel(t, "https://old.example/mcp")
+	original := newOAuthHTTPServerModel(t, oldURL)
+	original.SessionMode = types.SessionModeStateful
 	require.NoError(t, db.Create(original).Error)
 	require.NoError(t, db.Create(&model.Tool{ServerID: original.ID, Name: "old-tool", InputSchema: []byte(`{"type":"object"}`)}).Error)
 	oldToken := model.UpstreamOAuthToken{
 		ServerName: original.Name, ServerID: original.ID, ServerCreatedAt: &original.CreatedAt,
-		Transport: original.Transport, UpstreamURL: "https://old.example/mcp",
-		ClientID: "old-client", AccessToken: "old-access", RefreshToken: "old-refresh",
+		Transport: original.Transport, UpstreamURL: oldURL,
+		ClientID: "old-client", AccessToken: oldUpstream.accessToken, TokenType: "Bearer", RefreshToken: "old-refresh",
+		ExpiresAt: time.Now().Add(time.Hour),
 	}
 	require.NoError(t, db.Create(&oldToken).Error)
 	oldConfig, err := storedUpstreamOAuthConfig(t.Context(), db, original)
 	require.NoError(t, err)
 	require.NotNil(t, oldConfig)
-	service.sessionManager.sessions[original.Name] = &ManagedSession{ServerName: original.Name}
+	_, err = service.sessionManager.GetOrCreateSession(t.Context(), original)
+	require.NoError(t, err)
 
 	attempt := startOAuthAttempt(t, service, input, true)
 	injected := errors.New("test token persistence failure")
@@ -369,7 +471,7 @@ func TestRuntimeRequiresReauthorizationForUnboundOAuthCredentials(t *testing.T) 
 
 	_, err := service.getSession(t.Context(), server)
 	require.Zero(t, legacySends.Load())
-	require.ErrorIs(t, err, mcpgotransport.ErrUnauthorized)
+	require.ErrorIs(t, err, apierrors.ErrUpstreamOAuthRequired)
 	credentials, err := service.GetUpstreamOAuthCredentialsForServer(t.Context(), server)
 	require.NoError(t, err)
 	require.Nil(t, credentials)
@@ -385,10 +487,8 @@ func TestRuntimeRequiresReauthorizationForUnboundOAuthCredentials(t *testing.T) 
 
 func TestStaleDeregistrationPreservesReplacementOAuthState(t *testing.T) {
 	db := setupTestDBForServerLifecycle(t)
-	service := newTestLifecycleService(t, db)
 	old := newOAuthHTTPServerModel(t, "https://old.example/mcp")
 	require.NoError(t, db.Create(old).Error)
-	createTestToolRecord(t, db, old, "old-tool", true)
 
 	current := newOAuthHTTPServerModel(t, "https://new.example/mcp")
 	current.ID = old.ID
@@ -403,23 +503,24 @@ func TestStaleDeregistrationPreservesReplacementOAuthState(t *testing.T) {
 		ReplaceServerID: current.ID, ReplaceServerCreatedAt: &current.CreatedAt, Force: true,
 		ExpiresAt: time.Now().Add(time.Minute),
 	}
-	// Another gateway commits a replacement after this caller loaded the old row.
-	service.SetToolDeletionCallback(func(...string) {
-		require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
-			if err := tx.Unscoped().Delete(old).Error; err != nil {
-				return err
-			}
-			if err := tx.Create(current).Error; err != nil {
-				return err
-			}
-			if err := tx.Create(&token).Error; err != nil {
-				return err
-			}
-			return tx.Create(&pending).Error
-		}))
-	})
+	require.NoError(t, db.Unscoped().Delete(old).Error)
+	require.NoError(t, db.Create(current).Error)
+	require.NoError(t, db.Create(&token).Error)
+	require.NoError(t, db.Create(&pending).Error)
+	tool := createTestToolRecord(t, db, current, "replacement-tool", true)
+	service := newTestLifecycleService(t, db)
 
-	assertRegistrationConflict(t, service.DeregisterMcpServer(old.Name), "definition_mismatch")
+	// Give deregistration the stale snapshot at the generation check while its
+	// delete still runs against the replacement rows.
+	const callback = "test:stale_deregistration_read"
+	require.NoError(t, db.Callback().Query().After("gorm:query").Register(callback, func(tx *gorm.DB) {
+		if server, ok := tx.Statement.Dest.(*model.McpServer); ok && server.Name == old.Name {
+			server.CreatedAt = old.CreatedAt
+		}
+	}))
+	err := service.DeregisterMcpServer(old.Name)
+	require.NoError(t, db.Callback().Query().Remove(callback))
+	assertRegistrationConflict(t, err, "definition_mismatch")
 	stored, err := service.GetMcpServer(current.Name)
 	require.NoError(t, err)
 	require.True(t, stored.CreatedAt.Equal(current.CreatedAt))
@@ -429,8 +530,9 @@ func TestStaleDeregistrationPreservesReplacementOAuthState(t *testing.T) {
 	result, err := service.GetUpstreamOAuthSessionStatus(t.Context(), pending.SessionID)
 	require.NoError(t, err)
 	require.Equal(t, OAuthSessionPending, result.Status)
+	require.NoError(t, db.First(tool).Error)
+	require.NotNil(t, service.mcpProxyServer.GetTool(mergeServerToolNames(current.Name, tool.Name)))
 
-	service.SetToolDeletionCallback(func(...string) {})
 	require.NoError(t, service.DeregisterMcpServer(current.Name))
 	_, err = service.GetUpstreamOAuthToken(current.Name)
 	require.ErrorIs(t, err, apierrors.ErrNotFound)

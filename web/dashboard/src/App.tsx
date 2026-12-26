@@ -7,6 +7,7 @@ import type {
   DashboardCreateToolGroupInput,
   DashboardDiagnosticsResponse,
   DashboardOAuthAuthorizationRequired,
+  DashboardOAuthSessionResponse,
   DashboardOverviewResponse,
   DashboardPrompt,
   DashboardPromptsResponse,
@@ -675,6 +676,7 @@ export default function App() {
     void cancelOAuthAttempt(sessionID, {
       onBusyChange: (busy) => setBusy("cancel-oauth", busy),
       onCancelled,
+      onTerminalStatus: handleOAuthSessionResult,
       onError: (message) => {
         setRegisterOAuth((current) =>
           current?.authorization.session_id === sessionID ? { ...current, error: message } : current,
@@ -773,6 +775,31 @@ export default function App() {
     );
   }
 
+  async function handleOAuthSessionResult(response: DashboardOAuthSessionResponse, signal?: AbortSignal) {
+    if (response.status === "completed") {
+      await loadDashboardData(true);
+      if (signal?.aborted) {
+        return;
+      }
+      setFeedback({
+        tone: "success",
+        message: `Server ${response.server_name ?? registerForm.name.trim()} registered.`,
+      });
+      closeRegisterModal();
+      return;
+    }
+
+    setRegisterOAuth((current) =>
+      current?.authorization.session_id === response.session_id
+        ? {
+            ...current,
+            hasOpenedBrowser: false,
+            error: response.error || "OAuth authorization could not be completed. Start registration again.",
+          }
+        : current,
+    );
+  }
+
   useEffect(() => {
     if (!registerOAuth?.hasOpenedBrowser || cancellingOAuth) {
       return;
@@ -780,63 +807,42 @@ export default function App() {
 
     const controller = new AbortController();
     let timer: number | undefined;
-    const sessionID = registerOAuth.authorization.session_id
+    const sessionID = registerOAuth.authorization.session_id;
 
     async function pollOAuthSession() {
       try {
-        const response = await api.getOAuthSession(sessionID, controller.signal)
+        const response = await api.getOAuthSession(sessionID, controller.signal);
         if (controller.signal.aborted) {
-          return
+          return;
         }
         if (response.status === "pending") {
           timer = window.setTimeout(() => void pollOAuthSession(), 2000);
-          return
+          return;
         }
-        if (response.status === "completed") {
-          await loadDashboardData(true)
-          if (controller.signal.aborted) {
-            return
-          }
-          setFeedback({
-            tone: "success",
-            message: `Server ${response.server_name ?? registerForm.name.trim()} registered.`,
-          })
-          closeRegisterModal()
-          return
-        }
-
-        setRegisterOAuth((current) =>
-          current
-            ? {
-                ...current,
-                hasOpenedBrowser: false,
-                error: response.error || "OAuth authorization could not be completed. Start registration again.",
-              }
-            : current,
-        )
+        await handleOAuthSessionResult(response, controller.signal);
       } catch (error) {
         if (controller.signal.aborted) {
-          return
+          return;
         }
-        const message = error instanceof Error ? error.message : "Failed to check OAuth authorization state."
+        const message = error instanceof Error ? error.message : "Failed to check OAuth authorization state.";
         setRegisterOAuth((current) =>
-          current
+          current?.authorization.session_id === sessionID
             ? {
                 ...current,
                 hasOpenedBrowser: false,
                 error: message,
               }
             : current,
-        )
+        );
       }
     }
 
-    void pollOAuthSession()
+    void pollOAuthSession();
     return () => {
       controller.abort();
       window.clearTimeout(timer);
     }
-  }, [registerOAuth?.authorization.session_id, registerOAuth?.hasOpenedBrowser, cancellingOAuth])
+  }, [registerOAuth?.authorization.session_id, registerOAuth?.hasOpenedBrowser, cancellingOAuth]);
 
   async function toggleServerEnabled(server: DashboardServer) {
     const nextEnabled = !server.enabled;
