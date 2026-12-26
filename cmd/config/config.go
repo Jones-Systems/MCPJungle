@@ -37,15 +37,29 @@ func Save(c *ClientConfig) error {
 	if err != nil {
 		return err
 	}
-	f, err := os.Create(path)
+	data, err := yaml.Marshal(c)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	return WritePrivateFile(path, data)
+}
 
-	encoder := yaml.NewEncoder(f)
-	defer encoder.Close()
-	return encoder.Encode(c)
+// WritePrivateFile replaces a configuration atomically with an owner-only file.
+// CreateTemp opens the file with 0600 permissions before any data is written.
+func WritePrivateFile(path string, data []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".mcpjungle-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
 }
 
 // Load loads the client configuration from the user's home directory on best-effort basis.

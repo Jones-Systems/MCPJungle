@@ -61,6 +61,19 @@ func NewDBConnection(dsn string, sqliteDBPath string) (*gorm.DB, error) {
 		if err != nil {
 			return nil, err
 		}
+		// Match the writer guard's creation mode without changing existing
+		// databases or creating a file for memory or existing-only DSNs.
+		mode := source.options.Get("mode")
+		if !source.inMemory() && (mode == "" || mode == "rwc") && source.requireWritable() == nil {
+			f, err := os.OpenFile(source.filename, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+			if err == nil {
+				if err := f.Close(); err != nil {
+					return nil, err
+				}
+			} else if !os.IsExist(err) {
+				return nil, fmt.Errorf("create SQLite database: %w", err)
+			}
+		}
 		source.options["_pragma"] = source.pragmas()
 		log.Printf("[db] Using sqlite database at %s", source.filename)
 		dialector = sqlite.Open(source.dsn())

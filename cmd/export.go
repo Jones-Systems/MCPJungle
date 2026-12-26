@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/mcpjungle/mcpjungle/cmd/config"
 	"github.com/spf13/cobra"
 )
 
@@ -75,8 +76,16 @@ func resolveTargetDirForExport() (string, error) {
 	targetDir = filepath.Clean(absDir)
 
 	// create the directory if it doesn't exist
-	if err := os.MkdirAll(targetDir, 0o755); err != nil {
+	if err := os.MkdirAll(targetDir, 0o700); err != nil {
 		return "", err
+	}
+
+	info, err := os.Lstat(targetDir)
+	if err != nil {
+		return "", err
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("export target must be a directory")
 	}
 
 	// ensure the target directory is empty
@@ -88,6 +97,9 @@ func resolveTargetDirForExport() (string, error) {
 		return "", fmt.Errorf("target directory %s is not empty", targetDir)
 	}
 
+	if err := os.Chmod(targetDir, 0o700); err != nil {
+		return "", err
+	}
 	return targetDir, nil
 }
 
@@ -97,7 +109,7 @@ func writeJSONConfigFile(entityDir, entityName string, entity any) error {
 	if err != nil {
 		return fmt.Errorf("failed to serialize entity %s/%s: %w", entityDir, entityName, err)
 	}
-	if err := os.WriteFile(filename, data, 0o644); err != nil {
+	if err := config.WritePrivateFile(filename, data); err != nil {
 		return fmt.Errorf("failed to write entity file %s: %w", filename, err)
 	}
 	return nil
@@ -112,11 +124,11 @@ func runExport(cmd *cobra.Command, args []string) error {
 	cmd.Printf("Creating subdirectories inside %s\n\n", targetDir)
 
 	groupsDir := filepath.Join(targetDir, exportToolGroupsDir)
-	if err := os.Mkdir(groupsDir, 0o755); err != nil {
+	if err := os.Mkdir(groupsDir, 0o700); err != nil {
 		return fmt.Errorf("failed to create groups directory: %w", err)
 	}
 	serversDir := filepath.Join(targetDir, exportMcpServersDir)
-	if err := os.Mkdir(serversDir, 0o755); err != nil {
+	if err := os.Mkdir(serversDir, 0o700); err != nil {
 		return fmt.Errorf("failed to create mcp servers directory: %w", err)
 	}
 
