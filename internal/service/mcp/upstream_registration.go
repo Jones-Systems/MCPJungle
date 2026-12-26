@@ -387,11 +387,11 @@ type upstreamCatalog struct {
 }
 
 func discoverUpstreamCatalog(ctx context.Context, name string, c *mcpgoclient.Client) (upstreamCatalog, error) {
-	tools, err := c.ListTools(ctx, protocol.ListToolsRequest{})
+	tools, err := discoverUpstreamTools(ctx, c)
 	if err != nil {
 		return upstreamCatalog{}, fmt.Errorf("failed to fetch tools from MCP server %s: %w", name, err)
 	}
-	catalog := upstreamCatalog{tools: tools.Tools}
+	catalog := upstreamCatalog{tools: tools}
 	if c.GetServerCapabilities().Prompts != nil {
 		prompts, err := c.ListPrompts(ctx, protocol.ListPromptsRequest{})
 		if err != nil {
@@ -409,6 +409,60 @@ func discoverUpstreamCatalog(ctx context.Context, name string, c *mcpgoclient.Cl
 		}
 	}
 	return catalog, nil
+}
+
+func discoverUpstreamTools(ctx context.Context, c *mcpgoclient.Client) ([]protocol.Tool, error) {
+	var tools []protocol.Tool
+	seenNames := make(map[string]struct{})
+	seenCursors := make(map[protocol.Cursor]struct{})
+	request := protocol.ListToolsRequest{}
+	for {
+		// Read the raw result so decoding preserves arbitrary JSON Schema keywords.
+		response, err := c.GetTransport().SendRequest(ctx, mcpgotransport.JSONRPCRequest{
+			JSONRPC: protocol.JSONRPC_VERSION,
+			ID:      protocol.NewRequestId(fmt.Sprintf("upstream-tools-list-%d", len(seenCursors))),
+			Method:  "tools/list",
+			Params:  request.Params,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if response == nil {
+			return nil, errors.New("missing tools/list response")
+		}
+		if response.Error != nil {
+			return nil, response.Error.AsError()
+		}
+		var page struct {
+			Tools      []json.RawMessage `json:"tools"`
+			NextCursor protocol.Cursor   `json:"nextCursor"`
+		}
+		if err := json.Unmarshal(response.Result, &page); err != nil {
+			return nil, err
+		}
+		if page.Tools == nil {
+			return nil, errors.New("missing tools in tools/list result")
+		}
+		for _, definition := range page.Tools {
+			tool, err := decodeManagedToolDefinition(definition)
+			if err != nil {
+				return nil, fmt.Errorf("invalid tool definition: %w", err)
+			}
+			if _, exists := seenNames[tool.Name]; exists {
+				return nil, fmt.Errorf("duplicate tool name %q", tool.Name)
+			}
+			seenNames[tool.Name] = struct{}{}
+			tools = append(tools, tool)
+		}
+		if page.NextCursor == "" {
+			return tools, nil
+		}
+		if _, exists := seenCursors[page.NextCursor]; exists {
+			return nil, errors.New("repeated tools/list cursor")
+		}
+		seenCursors[page.NextCursor] = struct{}{}
+		request.Params.Cursor = page.NextCursor
+	}
 }
 
 func (catalog *upstreamCatalog) save(tx *gorm.DB, server *model.McpServer) error {

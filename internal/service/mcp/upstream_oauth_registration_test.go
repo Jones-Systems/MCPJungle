@@ -15,6 +15,7 @@ import (
 	"time"
 
 	mcpgotransport "github.com/mark3labs/mcp-go/client/transport"
+	protocol "github.com/mark3labs/mcp-go/mcp"
 	mcpserver "github.com/mark3labs/mcp-go/server"
 	"github.com/mcpjungle/mcpjungle/internal/db"
 	"github.com/mcpjungle/mcpjungle/internal/migrations"
@@ -68,6 +69,88 @@ func awaitOAuthRequest(t *testing.T, entered <-chan struct{}) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for upstream OAuth request")
 	}
+}
+
+func TestUpstreamRegistrationPreservesPaginatedToolDefinition(t *testing.T) {
+	rich := protocol.Tool{
+		Name:            "rich",
+		Description:     "Tool with conditional inputs",
+		RawInputSchema:  json.RawMessage(`{"type":"object","title":"Query","oneOf":[{"required":["id"]},{"required":["slug"]}],"patternProperties":{"^tag_":{"type":"string"}}}`),
+		RawOutputSchema: json.RawMessage(`{"type":"object","title":"Status","properties":{"ok":{"type":"boolean"}},"required":["ok"]}`),
+		Annotations:     protocol.ToolAnnotation{Title: "Rich tool"},
+		Meta:            &protocol.Meta{AdditionalFields: map[string]any{"vendor": "extension"}},
+	}
+	handler := func(context.Context, protocol.CallToolRequest) (*protocol.CallToolResult, error) {
+		return protocol.NewToolResultText("ok"), nil
+	}
+	upstream := mcpserver.NewMCPServer("catalog", "1", mcpserver.WithPaginationLimit(1))
+	upstream.AddTool(protocol.NewTool("first"), handler)
+	upstream.AddTool(rich, handler)
+	streamable := httptest.NewServer(mcpserver.NewStreamableHTTPServer(upstream))
+	t.Cleanup(streamable.Close)
+	sse := mcpserver.NewTestServer(upstream)
+	t.Cleanup(sse.Close)
+
+	wantStored, err := json.Marshal(rich)
+	require.NoError(t, err)
+	for _, input := range []types.RegisterServerInput{
+		{Name: "catalog", Transport: string(types.TransportStreamableHTTP), URL: streamable.URL},
+		{Name: "catalog", Transport: string(types.TransportSSE), URL: sse.URL + "/sse"},
+	} {
+		t.Run(input.Transport, func(t *testing.T) {
+			db := setupTestDBForServerLifecycle(t)
+			pool, err := db.DB()
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, pool.Close()) })
+			service := newTestLifecycleService(t, db)
+			server, err := createServerFromRegisterInput(&input)
+			require.NoError(t, err)
+			require.NoError(t, service.RegisterMcpServerWithOAuthSupport(t.Context(), &input, server, false, ""))
+
+			var stored model.Tool
+			require.NoError(t, db.Take(&stored, "server_id = ? AND name = ?", server.ID, rich.Name).Error)
+			require.JSONEq(t, string(rich.RawInputSchema), string(stored.InputSchema))
+			require.JSONEq(t, string(wantStored), string(stored.Definition))
+
+			canonical := rich
+			canonical.Name = mergeServerToolNames(server.Name, rich.Name)
+			wantPublished, err := json.Marshal(canonical)
+			require.NoError(t, err)
+			assertPublished := func(svc *MCPService) {
+				t.Helper()
+				proxy := svc.mcpProxyServer
+				if server.Transport == types.TransportSSE {
+					proxy = svc.sseMcpProxyServer
+				}
+				published := proxy.GetTool(canonical.Name)
+				require.NotNil(t, published)
+				got, err := json.Marshal(published.Tool)
+				require.NoError(t, err)
+				require.JSONEq(t, string(wantPublished), string(got))
+			}
+			assertPublished(service)
+			assertPublished(newTestLifecycleService(t, db))
+		})
+	}
+}
+
+func TestUpstreamRegistrationRejectsDuplicateToolNames(t *testing.T) {
+	service, _ := newOAuthCapableService(t)
+	upstream := mcpserver.NewMCPServer("catalog", "1", mcpserver.WithToolFilter(func(_ context.Context, tools []protocol.Tool) []protocol.Tool {
+		return append(tools, tools...)
+	}))
+	upstream.AddTool(protocol.NewTool("echo"), func(context.Context, protocol.CallToolRequest) (*protocol.CallToolResult, error) {
+		return protocol.NewToolResultText("ok"), nil
+	})
+	streamable := httptest.NewServer(mcpserver.NewStreamableHTTPServer(upstream))
+	t.Cleanup(streamable.Close)
+	input := oauthRegistrationInput(streamable.URL)
+	server := newOAuthHTTPServerModel(t, input.URL)
+
+	err := service.RegisterMcpServerWithOAuthSupport(t.Context(), input, server, false, "")
+	require.ErrorContains(t, err, `duplicate tool name "echo"`)
+	_, err = service.GetMcpServer(server.Name)
+	require.ErrorIs(t, err, apierrors.ErrNotFound)
 }
 
 func TestOAuthNameConflictsStopBeforeUpstreamIO(t *testing.T) {
