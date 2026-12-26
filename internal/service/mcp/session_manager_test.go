@@ -263,31 +263,24 @@ func TestSessionManager_LastUsedAtUpdated(t *testing.T) {
 }
 
 func TestSessionResult_CloseIfApplicable(t *testing.T) {
-	tests := []struct {
-		name        string
-		shouldClose bool
-	}{
-		{
-			name:        "stateless session should close",
-			shouldClose: true,
-		},
-		{
-			name:        "stateful session should not close",
-			shouldClose: false,
-		},
-	}
+	var empty sessionResult
+	empty.closeIfApplicable()
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			sr := &sessionResult{
-				client:      nil, // nil client for testing
-				shouldClose: tt.shouldClose,
-			}
+	var statelessCloses int
+	stateless := &sessionResult{closeStateless: func() { statelessCloses++ }}
+	stateless.closeIfApplicable()
+	stateless.closeIfApplicable()
+	assert.Equal(t, 1, statelessCloses)
 
-			// Should not panic even with nil client
-			sr.closeIfApplicable()
-		})
-	}
+	sm := NewSessionManager(&SessionManagerConfig{})
+	defer sm.Shutdown()
+	fixture := &registrationFixtureTransport{}
+	managed := &ManagedSession{Client: client.NewClient(fixture), inFlight: 1}
+	stateful := &sessionResult{sessionManager: sm, managed: managed}
+	stateful.closeIfApplicable()
+	stateful.closeIfApplicable()
+	assert.Zero(t, managed.inFlight)
+	assert.Zero(t, fixture.closeCalls)
 }
 
 func TestSessionManager_InvalidateSession(t *testing.T) {
@@ -387,11 +380,9 @@ func TestSessionResult_InvalidateOnError(t *testing.T) {
 				LastUsedAt: time.Now(),
 			}
 
-			sr := &sessionResult{
-				client:         nil,
-				shouldClose:    tt.shouldClose,
-				serverName:     "test-server",
-				sessionManager: tt.sessionManager,
+			sr := &sessionResult{sessionManager: tt.sessionManager}
+			if !tt.shouldClose {
+				sr.managed = sm.sessions["test-server"]
 			}
 
 			sr.invalidateOnError(tt.err)

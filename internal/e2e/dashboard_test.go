@@ -13,6 +13,7 @@ import (
 	"github.com/mcpjungle/mcpjungle/internal/model"
 	"github.com/mcpjungle/mcpjungle/pkg/types"
 	"github.com/stretchr/testify/require"
+	"gorm.io/datatypes"
 )
 
 func TestDashboardRootServedInDevMode(t *testing.T) {
@@ -331,6 +332,59 @@ func TestDashboardToolGroupsCRUDAndValidation(t *testing.T) {
 	var finalPayload map[string]any
 	decodeJSON(t, finalListResp, &finalPayload)
 	require.Empty(t, finalPayload["tool_groups"])
+}
+
+func TestDashboardToolGroupsRetainHealthyToolsAfterServerDeregistration(t *testing.T) {
+	env := setupE2EServer(t, model.ModeDev)
+	for _, name := range []string{"healthy", "retired"} {
+		upstream, err := model.NewStdioServer(name, "", "/fixture", nil, nil, "")
+		require.NoError(t, err)
+		require.NoError(t, env.db.Create(upstream).Error)
+		require.NoError(t, env.db.Create(&model.Tool{
+			Name: "echo", ServerID: upstream.ID, Enabled: true, InputSchema: datatypes.JSON(`{"type":"object"}`),
+		}).Error)
+	}
+	require.NoError(t, env.db.Create(&model.ToolGroup{
+		Name: "mixed", IncludedServers: datatypes.JSON(`["healthy","retired"]`),
+	}).Error)
+	deleted := env.do(t, http.MethodDelete, "/api/v0/servers/retired", nil, "")
+	defer drain(deleted)
+	require.Equal(t, http.StatusNoContent, deleted.StatusCode)
+
+	type groupSummary struct {
+		Name      string `json:"name"`
+		ToolCount int    `json:"tool_count"`
+		Tools     []struct {
+			CanonicalName string `json:"canonical_name"`
+		} `json:"tools"`
+	}
+	checkGroup := func(t *testing.T, group groupSummary) {
+		t.Helper()
+		require.Equal(t, "mixed", group.Name)
+		require.Equal(t, 1, group.ToolCount)
+		require.Len(t, group.Tools, 1)
+		require.Equal(t, "healthy__echo", group.Tools[0].CanonicalName)
+	}
+	const path = "/api/dashboard/tool-groups"
+	t.Run("list", func(t *testing.T) {
+		resp := env.do(t, http.MethodGet, path, nil, "")
+		defer drain(resp)
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		var list struct {
+			ToolGroups []groupSummary `json:"tool_groups"`
+		}
+		decodeJSON(t, resp, &list)
+		require.Len(t, list.ToolGroups, 1)
+		checkGroup(t, list.ToolGroups[0])
+	})
+	t.Run("detail", func(t *testing.T) {
+		resp := env.do(t, http.MethodGet, path+"/mixed", nil, "")
+		defer drain(resp)
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		var group groupSummary
+		decodeJSON(t, resp, &group)
+		checkGroup(t, group)
+	})
 }
 
 func TestDashboardRegisterServerHandlesOAuth(t *testing.T) {

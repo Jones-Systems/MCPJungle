@@ -563,6 +563,17 @@ func runStartServer(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("failed to create server: %v", err)
 	}
+	transportsStopped := false
+	defer func() {
+		if transportsStopped {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := s.Shutdown(ctx); err != nil {
+			log.Printf("[server] Failed to shut down MCP transports: %v", err)
+		}
+	}()
 
 	// determine server init status
 	ok, err := s.IsInitialized()
@@ -605,6 +616,7 @@ func runStartServer(cmd *cobra.Command, args []string) error {
 
 	// Create a cancellable base context for all requests - when cancelled, all active connections terminate
 	requestBaseCtx, cancelRequests := context.WithCancel(context.Background())
+	defer cancelRequests()
 
 	// Create HTTP server for graceful shutdown support
 	httpServer := &http.Server{
@@ -624,34 +636,53 @@ func runStartServer(cmd *cobra.Command, args []string) error {
 	// Channel to receive OS signals
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(quit)
 
-	// Start the server in a goroutine
+	listenResult := make(chan error, 1)
 	go func() {
-		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Fatalf("failed to run the server: %v", err)
-		}
+		listenResult <- httpServer.ListenAndServe()
 	}()
 
-	// Block until we receive a shutdown signal
-	sig := <-quit
-	log.Printf("[server] Received signal %v, initiating graceful shutdown...\n", sig)
+	var serveErr error
+	select {
+	case sig := <-quit:
+		log.Printf("[server] Received signal %v, initiating graceful shutdown...\n", sig)
+	case err := <-listenResult:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serveErr = fmt.Errorf("failed to run the server: %w", err)
+		}
+	case <-cmd.Context().Done():
+		serveErr = cmd.Context().Err()
+	}
 
 	cancelRequests()
 	drainCtx, drainCancel := context.WithTimeout(context.Background(), 50*time.Second)
-	drainErr := mcpService.ShutdownRegistrations(drainCtx)
+	transportErr := s.Shutdown(drainCtx)
+	transportsStopped = true
+	if transportErr != nil {
+		transportErr = fmt.Errorf("failed to shut down MCP transports: %w", transportErr)
+	}
+	drainErr := mcpService.ShutdownWithError(drainCtx)
 	drainCancel()
 	if drainErr != nil {
-		return fmt.Errorf("registration drain failed; writer guard retained: %w", drainErr)
+		if guard != nil {
+			guard.retain()
+			// A later successful registration-only drain must not release this guard.
+			guard = nil
+			drainErr = fmt.Errorf("writer guard retained: %w", drainErr)
+		}
 	}
-	// Registration workers are drained before stateful sessions and the writer guard close.
-	mcpService.Shutdown()
 
 	// Gracefully shutdown the HTTP server with a timeout
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	if err := httpServer.Shutdown(shutdownCtx); err != nil {
-		return fmt.Errorf("server forced to shutdown: %v", err)
+	httpErr := httpServer.Shutdown(shutdownCtx)
+	if httpErr != nil {
+		httpErr = fmt.Errorf("server forced to shutdown: %w", httpErr)
+	}
+	if err := errors.Join(serveErr, transportErr, drainErr, httpErr); err != nil {
+		return err
 	}
 
 	log.Println("[server] Server gracefully stopped")

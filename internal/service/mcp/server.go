@@ -182,8 +182,11 @@ func (m *MCPService) deregisterLegacyMcpServer(name string) error {
 		return fmt.Errorf("failed to remove pending upstream OAuth sessions for server %s: %w", name, err)
 	}
 
-	// Close any stateful session associated with this server
-	m.sessionManager.CloseSession(name)
+	if m.sessionManager != nil {
+		if err := m.sessionManager.CloseSession(name); err != nil {
+			return fmt.Errorf("server %s was removed, but its sessions failed to close: %w", name, err)
+		}
+	}
 
 	return nil
 }
