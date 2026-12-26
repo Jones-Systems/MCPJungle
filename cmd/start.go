@@ -481,7 +481,8 @@ func runStartServer(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	bindPort := getBindPort()
-	bindAddr := net.JoinHostPort(getBindHost(cmd), bindPort)
+	bindHost := getBindHost(cmd)
+	bindAddr := net.JoinHostPort(bindHost, bindPort)
 
 	mcpProxyServer, sseMcpProxyServer := newProxyServers()
 
@@ -548,6 +549,9 @@ func runStartServer(cmd *cobra.Command, args []string) error {
 
 	// create the API server
 	opts := &api.ServerOptions{
+		BindHost:          bindHost,
+		BindPort:          bindPort,
+		DesiredServerMode: desiredServerMode,
 		MCPProxyServer:    mcpProxyServer,
 		SseMcpProxyServer: sseMcpProxyServer,
 		MCPService:        mcpService,
@@ -597,6 +601,10 @@ func runStartServer(cmd *cobra.Command, args []string) error {
 					" don't forget to initialize it by running the `init-server` command",
 			)
 		}
+	}
+
+	if desiredServerMode == model.ModeDev {
+		log.Print("WARNING: authentication is disabled in development mode. Only allow trusted clients to connect.")
 	}
 
 	// Display startup banner when the server is started

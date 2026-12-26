@@ -7,7 +7,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/mcpjungle/mcpjungle/internal/service/mcp"
-	"github.com/mcpjungle/mcpjungle/pkg/apierrors"
 	"github.com/mcpjungle/mcpjungle/pkg/types"
 )
 
@@ -39,6 +38,8 @@ func (s *Server) dashboardRegisterServerHandler() gin.HandlerFunc {
 			return
 		}
 
+		// The dashboard owns its callback. Only the separate CLI flow accepts a client redirect.
+		input.OAuthRedirectURI = s.requestBaseURL(c) + "/api/dashboard/oauth/callback"
 		server, err := createServerModelFromInput(&input)
 		if err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -46,12 +47,6 @@ func (s *Server) dashboardRegisterServerHandler() gin.HandlerFunc {
 		}
 
 		err = s.mcpService.RegisterMcpServerWithOAuthSupport(c, &input, server, false, "dashboard")
-		if err != nil {
-			if errors.Is(err, apierrors.ErrUpstreamOAuthRequired) {
-				input.OAuthRedirectURI = requestBaseURL(c) + "/api/dashboard/oauth/callback"
-				err = s.mcpService.RegisterMcpServerWithOAuthSupport(c, &input, server, false, "dashboard")
-			}
-		}
 		if err != nil {
 			var oauthErr *mcp.UpstreamOAuthAuthorizationPendingError
 			if errors.As(err, &oauthErr) {

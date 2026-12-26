@@ -3,6 +3,7 @@ package cmd
 import (
 	"errors"
 	"fmt"
+	"os"
 
 	"github.com/mcpjungle/mcpjungle/cmd/config"
 	"github.com/spf13/cobra"
@@ -12,7 +13,7 @@ var initServerCmd = &cobra.Command{
 	Use:   "init-server",
 	Short: "Initialize the MCPJungle Server (for Enterprise Mode only)",
 	Long: "If the MCPJungle Server was started in Enterprise Mode, use this command to initialize the server.\n" +
-		"Initialization is required before you can use the server.\n",
+		"If a bootstrap token is configured, set MCPJUNGLE_INIT_TOKEN for this command.\n",
 	RunE: runInitServer,
 	Annotations: map[string]string{
 		"group": string(subCommandGroupAdvanced),
@@ -26,7 +27,7 @@ func init() {
 
 func runInitServer(cmd *cobra.Command, args []string) error {
 	fmt.Println("Initializing the MCPJungle Server in Enterprise Mode...")
-	resp, err := apiClient.InitServer()
+	resp, err := apiClient.InitServerWithToken(os.Getenv("MCPJUNGLE_INIT_TOKEN"))
 	if err != nil {
 		return fmt.Errorf("failed to initialize the server: %w", err)
 	}

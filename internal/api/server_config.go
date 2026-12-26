@@ -1,6 +1,7 @@
 package api
 
 import (
+	"crypto/subtle"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -9,11 +10,32 @@ import (
 
 func (s *Server) registerInitServerHandler() gin.HandlerFunc {
 	return func(c *gin.Context) {
+		if s.initToken != "" {
+			token := bearerToken(c.Request)
+			if len(c.Request.Header.Values("X-Init-Token")) == 1 && len(c.Request.Header.Values("Authorization")) == 0 {
+				token = c.GetHeader("X-Init-Token")
+			}
+			if subtle.ConstantTimeCompare([]byte(token), []byte(s.initToken)) != 1 {
+				c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid initialization token"})
+				return
+			}
+		}
 		var req struct {
 			Mode model.ServerMode `json:"mode" binding:"required,oneof=development enterprise production"`
 		}
 		if err := c.ShouldBindJSON(&req); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request body: " + err.Error()})
+			return
+		}
+		if req.Mode == model.ModeProd {
+			req.Mode = model.ModeEnterprise
+		}
+		desired := s.desiredServerMode
+		if desired == model.ModeProd {
+			desired = model.ModeEnterprise
+		}
+		if desired != "" && desired != req.Mode {
+			c.JSON(http.StatusForbidden, gin.H{"error": "requested mode conflicts with configured server mode"})
 			return
 		}
 		ok, err := s.configService.Init(req.Mode)

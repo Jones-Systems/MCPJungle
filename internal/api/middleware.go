@@ -11,6 +11,18 @@ import (
 	"github.com/mcpjungle/mcpjungle/pkg/types"
 )
 
+func bearerToken(r *http.Request) string {
+	if len(r.Header.Values("Authorization")) != 1 {
+		return ""
+	}
+	authHeader := r.Header.Get("Authorization")
+	token, ok := strings.CutPrefix(authHeader, "Bearer ")
+	if !ok || strings.ContainsAny(token, " \t\r\n,") {
+		return ""
+	}
+	return token
+}
+
 // requireInitialized is middleware to reject requests to certain routes if the server is not initialized
 func (s *Server) requireInitialized() gin.HandlerFunc {
 	return func(c *gin.Context) {
@@ -61,14 +73,15 @@ func (s *Server) verifyUserAuthForAPIAccess() gin.HandlerFunc {
 			c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "invalid server mode in context"})
 			return
 		}
+		// Service calls receive the request context, including authenticated caller identity.
+		c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), "mode", m))
 		if m == model.ModeDev {
 			// no auth is required in case of dev mode
 			c.Next()
 			return
 		}
 
-		authHeader := c.GetHeader("Authorization")
-		token := strings.TrimPrefix(authHeader, "Bearer ")
+		token := bearerToken(c.Request)
 		if token == "" {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "missing access token"})
 			return
@@ -83,6 +96,7 @@ func (s *Server) verifyUserAuthForAPIAccess() gin.HandlerFunc {
 
 		// Store user in context for potential role checks in subsequent handlers
 		c.Set("user", authenticatedUser)
+		c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), "user", authenticatedUser))
 		c.Next()
 	}
 }
@@ -185,8 +199,7 @@ func (s *Server) checkAuthForMcpProxyAccess() gin.HandlerFunc {
 			return
 		}
 
-		authHeader := c.GetHeader("Authorization")
-		token := strings.TrimPrefix(authHeader, "Bearer ")
+		token := bearerToken(c.Request)
 		if token == "" {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "missing MCP client access token"})
 			return
