@@ -355,7 +355,7 @@ assert_status \
   "POST" \
   "/api/v0/servers" \
   "400" \
-  "must be a valid http or https url" \
+  "invalid url: expected an HTTP or HTTPS endpoint" \
   "$ADMIN_TOKEN" \
   '{"name":"bad-http-url","transport":"streamable_http","url":"http:///missing-host"}'
 
