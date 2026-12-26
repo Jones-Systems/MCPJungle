@@ -9,6 +9,7 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/mcpjungle/mcpjungle/internal/model"
+	"github.com/mcpjungle/mcpjungle/pkg/types"
 	"github.com/stretchr/testify/require"
 )
 
@@ -69,6 +70,11 @@ func TestOAuthForceRegistrationKeepsOriginalUntilCallback(t *testing.T) {
 
 	newUpstream := newMockOAuthMCPServer(t)
 	replacement := startOAuthRegistration(t, env, newUpstream.server.URL+"/mcp", true)
+	resp = env.do(t, http.MethodPost, "/api/v0/servers?force=true", map[string]any{
+		"name": oldServer.Name, "transport": "stdio", "command": "unused-command",
+	}, "")
+	drain(resp)
+	require.Equal(t, http.StatusConflict, resp.StatusCode)
 	var whilePending model.McpServer
 	require.NoError(t, env.db.Where("name = ?", "oauthsrv").First(&whilePending).Error)
 	require.Equal(t, oldServer.ID, whilePending.ID)
@@ -81,4 +87,49 @@ func TestOAuthForceRegistrationKeepsOriginalUntilCallback(t *testing.T) {
 	require.NoError(t, env.db.Where("name = ?", "oauthsrv").First(&current).Error)
 	require.False(t, oldServer.CreatedAt.Equal(current.CreatedAt), "replacement should create a new registration")
 	require.Contains(t, string(current.Config), newUpstream.server.URL)
+}
+
+func TestDashboardOAuthCancelReleasesOnlyTheSelectedAttempt(t *testing.T) {
+	env := setupE2EServer(t, model.ModeDev)
+	upstream := newMockOAuthMCPServer(t)
+	input := map[string]any{
+		"name": "oauthsrv", "transport": "streamable_http", "url": upstream.server.URL + "/mcp",
+	}
+	start := func() types.RegisterServerResult {
+		resp := env.do(t, http.MethodPost, "/api/dashboard/servers", input, "")
+		defer drain(resp)
+		require.Equal(t, http.StatusAccepted, resp.StatusCode)
+		var result types.RegisterServerResult
+		decodeJSON(t, resp, &result)
+		require.NotNil(t, result.AuthorizationRequired)
+		return result
+	}
+	checkStatus := func(path, status string) {
+		resp := env.do(t, http.MethodGet, path, nil, "")
+		defer drain(resp)
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		var result struct{ Status string }
+		decodeJSON(t, resp, &result)
+		require.Equal(t, status, result.Status)
+	}
+	cancel := func(path string) {
+		resp := env.do(t, http.MethodDelete, path, nil, "")
+		defer drain(resp)
+		require.Equal(t, http.StatusNoContent, resp.StatusCode)
+	}
+
+	first := start()
+	firstPath := "/api/dashboard/oauth/session/" + first.AuthorizationRequired.SessionID
+	checkStatus(firstPath, "pending")
+	resp := env.do(t, http.MethodPost, "/api/dashboard/servers", input, "")
+	drain(resp)
+	require.Equal(t, http.StatusConflict, resp.StatusCode)
+	cancel(firstPath)
+	checkStatus(firstPath, "cancelled")
+
+	second := start()
+	require.NotEqual(t, first.AuthorizationRequired.SessionID, second.AuthorizationRequired.SessionID)
+	secondPath := "/api/dashboard/oauth/session/" + second.AuthorizationRequired.SessionID
+	cancel(firstPath)
+	checkStatus(secondPath, "pending")
 }

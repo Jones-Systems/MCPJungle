@@ -57,11 +57,23 @@ func (s *Server) dashboardOAuthSessionHandler() gin.HandlerFunc {
 			message = "OAuth authorization could not be completed. Start registration again."
 		case mcp.OAuthSessionExpired:
 			message = "OAuth authorization expired. Start registration again."
+		case mcp.OAuthSessionCancelled:
+			message = "OAuth authorization was cancelled. Start registration again."
 		}
 		c.JSON(http.StatusOK, dashboardOAuthSessionResponse{
 			SessionID: result.SessionID, Status: result.Status, ServerName: result.ServerName,
 			ExpiresAt: &result.ExpiresAt, Error: message,
 		})
+	}
+}
+
+func (s *Server) dashboardCancelOAuthSessionHandler() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if err := s.mcpService.CancelUpstreamOAuthSession(c.Request.Context(), c.Param("id")); err != nil {
+			handleServiceError(c, err)
+			return
+		}
+		c.Status(http.StatusNoContent)
 	}
 }
 

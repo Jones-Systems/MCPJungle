@@ -40,6 +40,11 @@ func Migrate(db *gorm.DB) error {
 	if err := db.AutoMigrate(&model.UpstreamOAuthSessionResult{}); err != nil {
 		return fmt.Errorf("auto-migration failed for UpstreamOAuthSessionResult model: %w", err)
 	}
+	if db.Dialector.Name() == "sqlite" {
+		if err := normalizeSQLiteOAuthDeadlines(db); err != nil {
+			return fmt.Errorf("failed to normalize upstream OAuth deadlines: %w", err)
+		}
+	}
 	if err := db.AutoMigrate(&model.UpstreamOAuthToken{}); err != nil {
 		return fmt.Errorf("auto-migration failed for UpstreamOAuthToken model: %v", err)
 	}

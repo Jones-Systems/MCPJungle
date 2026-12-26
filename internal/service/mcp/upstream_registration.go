@@ -67,15 +67,23 @@ func upstreamOAuthURL(server *model.McpServer) (string, error) {
 	return u.String(), nil
 }
 
+func registrationTargetURL(server *model.McpServer) (string, error) {
+	if server.Transport == types.TransportStdio {
+		return "", nil
+	}
+	return upstreamOAuthURL(server)
+}
+
 func (m *MCPService) registerUpstreamMcpServer(ctx context.Context, input *types.RegisterServerInput, server *model.McpServer, force bool, initiatedBy string) (resultErr error) {
 	if err := validateServerName(server.Name); err != nil {
 		return err
 	}
-	target, err := upstreamOAuthURL(server)
+	target, err := registrationTargetURL(server)
 	if err != nil {
 		return err
 	}
-	ctx, worker, err := m.beginRegistration(ctx, server.Name, "", false)
+	definition, _ := registrationDefinitionFromServer(server)
+	ctx, worker, err := m.beginRegistration(ctx, server.Name, definition, false)
 	if err != nil {
 		return err
 	}
@@ -89,19 +97,14 @@ func (m *MCPService) registerUpstreamMcpServer(ctx context.Context, input *types
 		if resultErr == nil || errors.As(resultErr, &pending) {
 			return
 		}
-		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), oauthCleanupTimeout)
-		defer cancel()
-		if err := oauthAttempt(m.db.WithContext(cleanupCtx), session).Where("state = ''").
-			Delete(&model.UpstreamOAuthPendingSession{}).Error; err != nil {
-			log.Printf("[WARN] failed to release upstream OAuth name reservation: %v", err)
-		}
+		m.releaseUpstreamOAuthName(ctx, session)
 	}()
 	if err := m.acquireCreateSlot(ctx, worker); err != nil {
 		return err
 	}
 	c, err := m.createRegistrationConnection(ctx, server, false)
 	if err != nil {
-		if setOAuthCleanupError(worker, err) || !errors.Is(err, mcpgotransport.ErrUnauthorized) {
+		if setOAuthCleanupError(worker, err) || target == "" || !errors.Is(err, mcpgotransport.ErrUnauthorized) {
 			return err
 		}
 		err = m.bootstrapUpstreamOAuth(ctx, input, server, session, worker)
@@ -109,6 +112,15 @@ func (m *MCPService) registerUpstreamMcpServer(ctx context.Context, input *types
 		return err
 	}
 	return m.finishUpstreamRegistration(ctx, server, session, c, nil, worker)
+}
+
+func (m *MCPService) releaseUpstreamOAuthName(ctx context.Context, session *model.UpstreamOAuthPendingSession) {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), oauthCleanupTimeout)
+	defer cancel()
+	if err := oauthAttempt(m.db.WithContext(cleanupCtx), session).Where("state = ''").
+		Delete(&model.UpstreamOAuthPendingSession{}).Error; err != nil {
+		log.Printf("[WARN] failed to release upstream registration name reservation: %v", err)
+	}
 }
 
 func setOAuthCleanupError(worker *registrationWorker, err error) bool {
@@ -121,45 +133,13 @@ func setOAuthCleanupError(worker *registrationWorker, err error) bool {
 }
 
 func (m *MCPService) reserveUpstreamOAuthName(ctx context.Context, server *model.McpServer, target string, force bool, initiatedBy string) (*model.UpstreamOAuthPendingSession, error) {
-	now := time.Now()
+	now := time.Now().UTC()
 	if err := m.sweepUpstreamOAuthSessions(ctx, now); err != nil {
 		return nil, err
 	}
 	name := model.UpstreamOAuthPendingSession{ServerName: server.Name}
 	if err := m.expireOAuthSessions(ctx, now, name, 1); err != nil {
 		return nil, err
-	}
-
-	db := m.db.WithContext(ctx)
-	existing, err := findUpstreamRegistration(db, server.Name)
-	if err != nil {
-		return nil, err
-	}
-	if existing != nil && !force {
-		return nil, conflict("name_exists")
-	}
-
-	var pending []model.UpstreamOAuthPendingSession
-	if err := db.Where(&name).Find(&pending).Error; err != nil {
-		return nil, err
-	}
-	for _, attempt := range pending {
-		if attempt.UpstreamURL != "" || attempt.ClaimedUntil != nil {
-			return nil, conflict("registration_inflight")
-		}
-		var input types.RegisterServerInput
-		if json.Unmarshal(attempt.ServerInput, &input) == nil {
-			if _, _, err := oauthServerFromInput(&input, &attempt); err == nil {
-				return nil, conflict("registration_inflight")
-			}
-		}
-		// Legacy rows with unusable registration input cannot be resumed.
-		if err := db.Transaction(func(tx *gorm.DB) error {
-			row := oauthAttempt(tx, &attempt).Where("claimed_until IS NULL")
-			return consumeOAuthSession(tx, row, &attempt, OAuthSessionFailed, now)
-		}); err != nil {
-			return nil, err
-		}
 	}
 
 	sessionID, err := generateOAuthSessionID()
@@ -171,18 +151,63 @@ func (m *MCPService) reserveUpstreamOAuthName(ctx context.Context, server *model
 		SessionID: sessionID, ServerName: server.Name, Transport: server.Transport, UpstreamURL: target,
 		ServerInput: []byte("{}"), Force: force, InitiatedBy: initiatedBy, ExpiresAt: deadline,
 	}
-	if existing != nil {
+	err = m.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// A competing publisher can consume its reservation while this insert
+		// waits. Read the server only after the insert has acquired the name.
+		insert := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(session)
+		if insert.Error != nil {
+			return insert.Error
+		}
+		if insert.RowsAffected != 1 {
+			return conflict("registration_inflight")
+		}
+		existing, err := findUpstreamRegistration(tx, server.Name)
+		if err != nil {
+			return err
+		}
+		if existing != nil && !force {
+			return conflict("name_exists")
+		}
+		if err := checkLegacyOAuthAttempts(tx, server.Name, now); err != nil {
+			return err
+		}
+		if existing == nil {
+			return nil
+		}
 		session.ReplaceServerID = existing.ID
 		session.ReplaceServerCreatedAt = &existing.CreatedAt
-	}
-	result := db.Clauses(clause.OnConflict{DoNothing: true}).Create(session)
-	if result.Error != nil {
-		return nil, result.Error
-	}
-	if result.RowsAffected != 1 {
-		return nil, conflict("registration_inflight")
+		return tx.Model(session).Updates(map[string]any{
+			"replace_server_id": existing.ID, "replace_server_created_at": existing.CreatedAt,
+		}).Error
+	})
+	if err != nil {
+		return nil, err
 	}
 	return session, nil
+}
+
+func checkLegacyOAuthAttempts(tx *gorm.DB, name string, now time.Time) error {
+	var pending []model.UpstreamOAuthPendingSession
+	if err := tx.Where("server_name = ? AND upstream_url = '' AND state <> ''", name).Find(&pending).Error; err != nil {
+		return err
+	}
+	for _, attempt := range pending {
+		if attempt.ClaimedUntil != nil {
+			return conflict("registration_inflight")
+		}
+		var input types.RegisterServerInput
+		if json.Unmarshal(attempt.ServerInput, &input) == nil {
+			if _, _, err := oauthServerFromInput(&input, &attempt); err == nil {
+				return conflict("registration_inflight")
+			}
+		}
+		// Legacy rows with unusable registration input cannot be resumed.
+		row := oauthAttempt(tx, &attempt).Where("claimed_until IS NULL")
+		if err := consumeOAuthSession(tx, row, &attempt, OAuthSessionFailed, now); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func findUpstreamRegistration(db *gorm.DB, name string) (*model.McpServer, error) {
@@ -221,7 +246,7 @@ func (m *MCPService) finishUpstreamRegistration(ctx context.Context, server *mod
 	if err != nil {
 		return err
 	}
-	target, err := upstreamOAuthURL(server)
+	target, err := registrationTargetURL(server)
 	if err != nil {
 		return err
 	}
@@ -242,19 +267,12 @@ func (m *MCPService) finishUpstreamRegistration(ctx context.Context, server *mod
 		}
 	}
 
-	// Closing the previous session can perform upstream I/O. Keep it outside
-	// the publication gate, while this worker still owns the name.
-	if session.ReplaceServerID != 0 {
-		if err := m.closeRegistrationSession(ctx, server.Name); err != nil {
-			return err
-		}
-	}
 	return m.withRegistrationPublication(ctx, server.Name, func() error {
 		var previous *model.McpServer
 		var removed upstreamCatalogNames
 		err := m.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			attempt := oauthAttempt(tx, session)
-			now := time.Now()
+			now := time.Now().UTC()
 			if credentials != nil {
 				attempt = attempt.Where("state = ? AND claimed_until > ?", session.State, now)
 				if err := consumeOAuthSession(tx, attempt, session, OAuthSessionCompleted, now); err != nil {
@@ -302,6 +320,8 @@ func (m *MCPService) finishUpstreamRegistration(ctx context.Context, server *mod
 			return fmt.Errorf("failed to register upstream MCP server: %w", err)
 		}
 		if previous != nil {
+			// Retire the cached client after commit while session admission is gated.
+			m.sessionManager.CloseSession(previous.Name)
 			m.unpublishUpstreamCatalog(previous, removed)
 		}
 		m.publishUpstreamCatalog(server, catalog)

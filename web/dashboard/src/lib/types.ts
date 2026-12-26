@@ -188,7 +188,7 @@ export interface DashboardRegisterServerResponse {
 
 export interface DashboardOAuthSessionResponse {
   session_id: string;
-  status: "pending" | "completed" | "failed" | "expired";
+  status: "pending" | "completed" | "failed" | "expired" | "cancelled";
   server_name?: string;
   expires_at?: string;
   error?: string;

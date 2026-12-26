@@ -55,12 +55,9 @@ type upstreamOAuthTokenStore struct {
 }
 
 func (s *upstreamOAuthTokenStore) tokens(ctx context.Context) *gorm.DB {
-	query := s.db.WithContext(ctx).Model(&model.UpstreamOAuthToken{}).
-		Where("server_name = ? AND transport = ?", s.serverName, s.transport)
-	if s.tokenID == 0 {
-		return query.Where("server_id = 0 AND upstream_url = ''")
-	}
-	return query.Where("id = ? AND created_at = ?", s.tokenID, s.createdAt)
+	return s.db.WithContext(ctx).Model(&model.UpstreamOAuthToken{}).
+		Where("server_name = ? AND transport = ? AND id = ? AND created_at = ?", s.serverName, s.transport, s.tokenID, s.createdAt).
+		Where("server_id <> 0 AND server_created_at IS NOT NULL AND upstream_url <> ''")
 }
 
 // GetToken loads the token for the registered connection's credential generation.
@@ -108,34 +105,18 @@ func upstreamOAuthCredentialsForServer(ctx context.Context, db *gorm.DB, server 
 	if err != nil {
 		return nil, fmt.Errorf("failed to load stored OAuth token for server %s: %w", server.Name, err)
 	}
-	if record.Transport != server.Transport {
+	// A pre-upgrade attempt could store credentials for a different URL under
+	// this name. Only a verified target and generation can reuse credentials.
+	if record.Transport != server.Transport || record.UpstreamURL == "" || record.ServerID == 0 ||
+		record.ServerID != server.ID || record.ServerCreatedAt == nil || !record.ServerCreatedAt.Equal(server.CreatedAt) {
 		return nil, nil
 	}
 	target, err := upstreamOAuthURL(server)
 	if err != nil {
 		return nil, err
 	}
-	if record.ServerID != 0 || record.UpstreamURL != "" {
-		if record.ServerID != server.ID || record.UpstreamURL != target ||
-			record.ServerCreatedAt == nil || !record.ServerCreatedAt.Equal(server.CreatedAt) {
-			return nil, nil
-		}
-	} else {
-		// Preexisting tokens lack a generation binding. Only attach one to the
-		// current server at this address.
-		var current model.McpServer
-		err := db.WithContext(ctx).Where("id = ? AND name = ? AND transport = ?", server.ID, server.Name, server.Transport).
-			First(&current).Error
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, nil
-		}
-		if err != nil {
-			return nil, err
-		}
-		url, err := upstreamOAuthURL(&current)
-		if err != nil || url != target || !current.CreatedAt.Equal(server.CreatedAt) {
-			return nil, err
-		}
+	if record.UpstreamURL != target {
+		return nil, nil
 	}
 	return record, nil
 }
@@ -311,7 +292,7 @@ func (m *MCPService) bootstrapUpstreamOAuth(ctx context.Context, input *types.Re
 	if err != nil {
 		return fmt.Errorf("failed to serialize server registration input: %w", err)
 	}
-	now := time.Now()
+	now := time.Now().UTC()
 	expiresAt := now.Add(upstreamOAuthPendingSessionTTL)
 	updated := oauthAttempt(m.db.WithContext(ctx), session).Where("state = '' AND expires_at > ?", now).
 		Updates(map[string]any{
@@ -504,7 +485,7 @@ func (m *MCPService) CompleteUpstreamOAuthSession(ctx context.Context, sessionID
 		return nil, fmt.Errorf("upstream OAuth session state mismatch: %w", apierrors.ErrInvalidInput)
 	}
 
-	now = time.Now()
+	now = time.Now().UTC()
 	if !session.ExpiresAt.After(now) {
 		if err := m.expireOAuthSessions(ctx, now, match, 1); err != nil {
 			return nil, err
@@ -654,4 +635,33 @@ func getStoredUpstreamOAuthToken(db *gorm.DB, serverName string) (*model.Upstrea
 		return nil, err
 	}
 	return &record, nil
+}
+
+func (m *MCPService) deleteLegacyServerOAuthState(server *model.McpServer) error {
+	return m.db.Transaction(func(tx *gorm.DB) error {
+		// Promotion also takes the pending attempt before changing the server row.
+		attempts := tx.Where("server_name = ?", server.Name)
+		if err := consumeOAuthSessions(tx, attempts, OAuthSessionCancelled, time.Now()); err != nil {
+			return err
+		}
+
+		row := tx.Unscoped().Where("id = ? AND name = ?", server.ID, server.Name)
+		if !server.CreatedAt.IsZero() {
+			row = row.Where("created_at = ?", server.CreatedAt)
+		}
+		deleted := row.Delete(&model.McpServer{})
+		if deleted.Error != nil {
+			return deleted.Error
+		}
+		if deleted.RowsAffected != 1 {
+			return conflict("definition_mismatch")
+		}
+
+		// The deleted generation can also have an unusable pre-upgrade token
+		// with no generation binding, which is safe to remove after this check.
+		return tx.Unscoped().Where("server_name = ?", server.Name).
+			Where("(server_id = ? AND server_created_at = ?) OR (server_id = 0 AND upstream_url = '')",
+				server.ID, server.CreatedAt).
+			Delete(&model.UpstreamOAuthToken{}).Error
+	})
 }

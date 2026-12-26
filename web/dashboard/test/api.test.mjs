@@ -2,6 +2,23 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { api } from "../src/lib/api.ts";
 
+test("cancels only the selected OAuth attempt", async (t) => {
+  const fetch = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 204 }));
+
+  assert.equal(await api.cancelOAuthSession("stateful-1"), undefined);
+
+  assert.equal(fetch.mock.callCount(), 1);
+  const [url, request] = fetch.mock.calls[0].arguments;
+  assert.equal(url, "/api/dashboard/oauth/session/stateful-1");
+  assert.equal(request.method, "DELETE");
+});
+
+test("reports a failed OAuth cancellation", async (t) => {
+  t.mock.method(globalThis, "fetch", async () => Response.json({ error: "Cancellation failed" }, { status: 500 }));
+
+  await assert.rejects(api.cancelOAuthSession("stateful-1"), { message: "Cancellation failed" });
+});
+
 for (const { toggle, path, name, enabled } of [
   {
     toggle: api.setToolEnabled,

@@ -54,6 +54,8 @@ export const api = {
     }),
   getOAuthSession: (sessionID: string, signal?: AbortSignal) =>
     requestJSON<DashboardOAuthSessionResponse>(`/api/dashboard/oauth/session/${encodeURIComponent(sessionID)}`, { signal }),
+  cancelOAuthSession: (sessionID: string) =>
+    requestJSON<void>(`/api/dashboard/oauth/session/${encodeURIComponent(sessionID)}`, { method: "DELETE" }),
   createToolGroup: (body: DashboardCreateToolGroupInput) =>
     requestJSON("/api/dashboard/tool-groups", {
       method: "POST",

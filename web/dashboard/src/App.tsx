@@ -664,9 +664,23 @@ export default function App() {
     setRegisterForm(createInitialRegisterForm());
   }
 
-  function resetRegisterOAuthStep(message = "") {
-    setRegisterOAuth(null);
-    setRegisterError(message);
+  async function restartRegisterOAuth() {
+    if (!registerOAuth) {
+      return;
+    }
+    const sessionID = registerOAuth.authorization.session_id;
+    setBusy("cancel-oauth", true);
+    try {
+      await api.cancelOAuthSession(sessionID);
+      setRegisterOAuth((current) => current?.authorization.session_id === sessionID ? null : current);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Failed to cancel OAuth authorization.";
+      setRegisterOAuth((current) =>
+        current?.authorization.session_id === sessionID ? { ...current, error: message } : current,
+      );
+    } finally {
+      setBusy("cancel-oauth", false);
+    }
   }
 
   function openToolGroupModal() {
@@ -2174,12 +2188,13 @@ export default function App() {
                   <>
                     <button
                       className="secondary-action"
-                      onClick={() => resetRegisterOAuthStep("Start registration again to retry OAuth.")}
+                      disabled={isBusy("cancel-oauth")}
+                      onClick={() => void restartRegisterOAuth()}
                       type="button"
                     >
                       Start over
                     </button>
-                    <button className="primary-action" onClick={startRegisterOAuth} type="button">
+                    <button className="primary-action" disabled={isBusy("cancel-oauth")} onClick={startRegisterOAuth} type="button">
                       {registerOAuth.hasOpenedBrowser ? "Open OAuth again" : "Continue OAuth"}
                     </button>
                   </>

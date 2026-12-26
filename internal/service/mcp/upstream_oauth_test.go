@@ -189,13 +189,18 @@ func TestUpstreamOAuthTokenStore_SaveAndGetToken(t *testing.T) {
 
 	setup := testhelpers.SetupTestDB(t)
 
+	server := newOAuthHTTPServerModel(t, "https://example.com/mcp")
+	require.NoError(t, setup.DB.Create(server).Error)
 	record := &model.UpstreamOAuthToken{
-		ServerName:   "todoist",
-		Transport:    types.TransportStreamableHTTP,
-		ClientID:     "client-id",
-		ClientSecret: "client-secret",
-		RedirectURI:  "http://127.0.0.1:7777/oauth/callback",
-		Scopes:       scopesToJSON([]string{"mcp.read"}),
+		ServerName:      server.Name,
+		Transport:       server.Transport,
+		ServerID:        server.ID,
+		ServerCreatedAt: &server.CreatedAt,
+		UpstreamURL:     "https://example.com/mcp",
+		ClientID:        "client-id",
+		ClientSecret:    "client-secret",
+		RedirectURI:     "http://127.0.0.1:7777/oauth/callback",
+		Scopes:          scopesToJSON([]string{"mcp.read"}),
 	}
 	testhelpers.AssertNoError(t, setup.DB.Create(record).Error)
 
@@ -203,6 +208,8 @@ func TestUpstreamOAuthTokenStore_SaveAndGetToken(t *testing.T) {
 		db:         setup.DB,
 		serverName: "todoist",
 		transport:  types.TransportStreamableHTTP,
+		tokenID:    record.ID,
+		createdAt:  record.CreatedAt,
 	}
 
 	token := &mcpgotransport.Token{

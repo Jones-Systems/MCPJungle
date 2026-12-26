@@ -22,7 +22,7 @@ func (m *MCPService) RegisterMcpServerWithOAuthSupport(
 	force bool,
 	initiatedBy string,
 ) error {
-	if s.Transport == types.TransportStreamableHTTP || s.Transport == types.TransportSSE {
+	if force || s.Transport == types.TransportStreamableHTTP || s.Transport == types.TransportSSE {
 		return m.registerUpstreamMcpServer(ctx, input, s, force, initiatedBy)
 	}
 	return m.registerMcpServerWithoutOAuth(ctx, s)
@@ -53,6 +53,11 @@ func (m *MCPService) registerMcpServer(ctx context.Context, s *model.McpServer, 
 	if err := validateServerName(s.Name); err != nil {
 		return err
 	}
+	reservation, err := m.reserveUpstreamOAuthName(ctx, s, "", false, "")
+	if err != nil {
+		return err
+	}
+	defer m.releaseUpstreamOAuthName(ctx, reservation)
 
 	// Upon registration, a server is always enabled. Admin can choose to disable it later.
 	s.Enabled = true
@@ -153,14 +158,8 @@ func (m *MCPService) deregisterLegacyMcpServer(name string) error {
 			err,
 		)
 	}
-	if err := m.db.Unscoped().Delete(s).Error; err != nil {
+	if err := m.deleteLegacyServerOAuthState(s); err != nil {
 		return fmt.Errorf("failed to deregister server %s: %w", name, err)
-	}
-	if err := m.db.Unscoped().Where("server_name = ?", name).Delete(&model.UpstreamOAuthToken{}).Error; err != nil {
-		return fmt.Errorf("failed to remove upstream OAuth tokens for server %s: %w", name, err)
-	}
-	if err := m.db.Unscoped().Where("server_name = ?", name).Delete(&model.UpstreamOAuthPendingSession{}).Error; err != nil {
-		return fmt.Errorf("failed to remove pending upstream OAuth sessions for server %s: %w", name, err)
 	}
 
 	// Close any stateful session associated with this server

@@ -3,14 +3,12 @@ package api
 import (
 	"errors"
 	"fmt"
-	"log"
 	"net/http"
 	"strconv"
 
 	"github.com/gin-gonic/gin"
 	"github.com/mcpjungle/mcpjungle/internal/model"
 	"github.com/mcpjungle/mcpjungle/internal/service/mcp"
-	"github.com/mcpjungle/mcpjungle/pkg/apierrors"
 	"github.com/mcpjungle/mcpjungle/pkg/types"
 )
 
@@ -40,26 +38,6 @@ func (s *Server) registerServerHandler() gin.HandlerFunc {
 		if err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
-		}
-
-		if force && server.Transport == types.TransportStdio {
-			// Remote replacement keeps the old registration until the new upstream is verified.
-			if _, err := s.mcpService.GetMcpServer(input.Name); err == nil {
-				log.Printf("[INFO] force=true: deregistering existing MCP server %s before re-registration", input.Name)
-				if err := s.mcpService.DeregisterMcpServer(input.Name); err != nil {
-					c.JSON(
-						http.StatusInternalServerError,
-						gin.H{"error": fmt.Sprintf("Error deregistering existing server with name %s: %v", input.Name, err)},
-					)
-					return
-				}
-			} else if !errors.Is(err, apierrors.ErrNotFound) {
-				c.JSON(
-					http.StatusInternalServerError,
-					gin.H{"error": fmt.Sprintf("Error checking for existing server with name %s: %v", input.Name, err)},
-				)
-				return
-			}
 		}
 
 		initiatedBy := ""

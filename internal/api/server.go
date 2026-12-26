@@ -367,6 +367,7 @@ func (s *Server) setupRouter() (*gin.Engine, error) {
 			dashboardAPI.POST("/servers", s.dashboardRegisterServerHandler())
 			dashboardAPI.GET("/oauth/callback", s.dashboardOAuthCallbackHandler())
 			dashboardAPI.GET("/oauth/session/:id", s.dashboardOAuthSessionHandler())
+			dashboardAPI.DELETE("/oauth/session/:id", s.dashboardCancelOAuthSessionHandler())
 			dashboardAPI.DELETE("/servers/:name", s.dashboardDeleteServerHandler())
 			dashboardAPI.PATCH("/servers/:name/enabled", s.dashboardSetServerEnabledHandler())
 			dashboardAPI.GET("/tools", s.dashboardToolsHandler())

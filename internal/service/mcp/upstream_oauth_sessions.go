@@ -17,6 +17,7 @@ const (
 	OAuthSessionCompleted = "completed"
 	OAuthSessionFailed    = "failed"
 	OAuthSessionExpired   = "expired"
+	OAuthSessionCancelled = "cancelled"
 
 	oauthSweepBatch      = 64
 	oauthResultRetention = 10 * time.Minute
@@ -41,6 +42,7 @@ func pendingOAuthSession(db *gorm.DB, match model.UpstreamOAuthPendingSession) (
 // sweepUpstreamOAuthSessions bounds both queues. A live claim keeps its row
 // through the callback deadline even if the browser authorization has expired.
 func (m *MCPService) sweepUpstreamOAuthSessions(ctx context.Context, now time.Time) error {
+	now = now.UTC()
 	if err := m.expireOAuthSessions(ctx, now, model.UpstreamOAuthPendingSession{}, oauthSweepBatch); err != nil {
 		return err
 	}
@@ -55,6 +57,7 @@ func (m *MCPService) sweepUpstreamOAuthSessions(ctx context.Context, now time.Ti
 }
 
 func (m *MCPService) expireOAuthSessions(ctx context.Context, now time.Time, match model.UpstreamOAuthPendingSession, limit int) error {
+	now = now.UTC()
 	db := m.db.WithContext(ctx)
 	const expired = "expires_at <= ? AND (claimed_until IS NULL OR claimed_until <= ?)"
 	var ids []uint
@@ -64,29 +67,35 @@ func (m *MCPService) expireOAuthSessions(ctx context.Context, now time.Time, mat
 		return err
 	}
 	return db.Transaction(func(tx *gorm.DB) error {
-		var sessions []model.UpstreamOAuthPendingSession
 		// Check expiry again in the delete so a callback that claimed a row
 		// after the selection can still finish.
-		err := tx.Unscoped().Where(&match).Where("id IN ?", ids).Where(expired, now, now).
-			Clauses(clause.Returning{Columns: []clause.Column{
-				{Name: "session_id"}, {Name: "server_name"}, {Name: "expires_at"}, {Name: "state"},
-			}}).Delete(&sessions).Error
-		if err != nil {
-			return err
-		}
-		var results []model.UpstreamOAuthSessionResult
-		for _, session := range sessions {
-			retainUntil := session.ExpiresAt.Add(oauthResultRetention)
-			if session.State != "" && retainUntil.After(now) {
-				result := oauthSessionResult(&session, OAuthSessionExpired, retainUntil)
-				results = append(results, result)
-			}
-		}
-		if len(results) != 0 {
-			return tx.Create(&results).Error
-		}
-		return nil
+		attempts := tx.Where(&match).Where("id IN ?", ids).Where(expired, now, now)
+		return consumeOAuthSessions(tx, attempts, OAuthSessionExpired, now)
 	})
+}
+
+func consumeOAuthSessions(tx, attempts *gorm.DB, status string, now time.Time) error {
+	var sessions []model.UpstreamOAuthPendingSession
+	err := attempts.Unscoped().Clauses(clause.Returning{Columns: []clause.Column{
+		{Name: "session_id"}, {Name: "server_name"}, {Name: "expires_at"}, {Name: "state"},
+	}}).Delete(&sessions).Error
+	if err != nil {
+		return err
+	}
+	var results []model.UpstreamOAuthSessionResult
+	for _, session := range sessions {
+		retainUntil := now.Add(oauthResultRetention)
+		if status == OAuthSessionExpired {
+			retainUntil = session.ExpiresAt.Add(oauthResultRetention)
+		}
+		if session.State != "" && retainUntil.After(now) {
+			results = append(results, oauthSessionResult(&session, status, retainUntil))
+		}
+	}
+	if len(results) != 0 {
+		return tx.Create(&results).Error
+	}
+	return nil
 }
 
 func oauthSessionResult(session *model.UpstreamOAuthPendingSession, status string, retainUntil time.Time) model.UpstreamOAuthSessionResult {
@@ -120,7 +129,7 @@ func consumeOAuthSession(tx *gorm.DB, attempt *gorm.DB, session *model.UpstreamO
 
 func (m *MCPService) findOAuthSessionResult(ctx context.Context, sessionID string, now time.Time) (*model.UpstreamOAuthSessionResult, error) {
 	var result model.UpstreamOAuthSessionResult
-	err := m.db.WithContext(ctx).Where("session_id = ? AND retain_until > ?", sessionID, now).First(&result).Error
+	err := m.db.WithContext(ctx).Where("session_id = ? AND retain_until > ?", sessionID, now.UTC()).First(&result).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, oauthSessionNotFound()
 	}
@@ -171,12 +180,21 @@ func (m *MCPService) FailUpstreamOAuthSession(ctx context.Context, state string)
 	if err != nil {
 		return err
 	}
-	now := time.Now()
+	now := time.Now().UTC()
 	if !session.ExpiresAt.After(now) {
 		return m.expireOAuthSessions(ctx, now, model.UpstreamOAuthPendingSession{SessionID: session.SessionID}, 1)
 	}
 	return m.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		attempt := oauthAttempt(tx, session).Where("state = ? AND claimed_until IS NULL AND expires_at > ?", state, now)
 		return consumeOAuthSession(tx, attempt, session, OAuthSessionFailed, now)
+	})
+}
+
+// CancelUpstreamOAuthSession releases a browser attempt and keeps its outcome
+// available to pollers. Repeated cancellation preserves any terminal result.
+func (m *MCPService) CancelUpstreamOAuthSession(ctx context.Context, sessionID string) error {
+	return m.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		attempt := tx.Where("session_id = ? AND state <> ''", sessionID)
+		return consumeOAuthSessions(tx, attempt, OAuthSessionCancelled, time.Now())
 	})
 }
