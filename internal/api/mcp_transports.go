@@ -8,39 +8,62 @@ import (
 	"time"
 
 	"github.com/mark3labs/mcp-go/server"
+	"github.com/mcpjungle/mcpjungle/internal/service/mcp"
 )
 
 const inboundSessionIdleTTL = time.Hour
 
 type mcpHTTPTransports struct {
-	streamable *server.StreamableHTTPServer
-	sse        *server.SSEServer
-	sessions   *inboundSessionIDs
-	lifetime   context.Context
-	cancel     context.CancelFunc
+	streamableProxy *server.MCPServer
+	idleTTL         time.Duration
+	streamableMu    sync.Mutex
+	streamable      *server.StreamableHTTPServer
+	sse             *server.SSEServer
+	sessions        *inboundSessionIDs
+	lifetime        context.Context
+	cancel          context.CancelFunc
 }
 
 func newMCPHTTPTransports(streamable, sse *server.MCPServer, groupPath string, idleTTL time.Duration) *mcpHTTPTransports {
 	lifetime, cancel := context.WithCancel(context.Background())
-	t := &mcpHTTPTransports{lifetime: lifetime, cancel: cancel}
+	t := &mcpHTTPTransports{streamableProxy: streamable, idleTTL: idleTTL, lifetime: lifetime, cancel: cancel}
 	if streamable != nil {
 		t.sessions = &inboundSessionIDs{lifetime: lifetime, live: make(map[string]inboundSession)}
-		t.streamable = server.NewStreamableHTTPServer(streamable,
-			server.WithSessionIdManager(t.sessions),
-			server.WithSessionIdleTTL(idleTTL),
-		)
 	}
 	if sse != nil {
-		t.sse = server.NewSSEServer(sse, server.WithDynamicBasePath(func(*http.Request, string) string {
-			return groupPath
-		}))
+		t.sse = server.NewSSEServer(sse,
+			server.WithDynamicBasePath(func(*http.Request, string) string { return groupPath }),
+			server.WithSSEContextFunc(func(ctx context.Context, _ *http.Request) context.Context {
+				return mcp.WithSSETransportLifetime(ctx, lifetime)
+			}),
+		)
 	}
 	return t
 }
 
-func (t *mcpHTTPTransports) serveStreamable(w http.ResponseWriter, r *http.Request) {
+func (t *mcpHTTPTransports) streamableHandler() *server.StreamableHTTPServer {
+	t.streamableMu.Lock()
+	defer t.streamableMu.Unlock()
+	if t.lifetime.Err() != nil {
+		return nil
+	}
 	if t.streamable == nil {
+		// The SDK starts its session sweeper during construction.
+		t.streamable = server.NewStreamableHTTPServer(t.streamableProxy,
+			server.WithSessionIdManager(t.sessions),
+			server.WithSessionIdleTTL(t.idleTTL),
+		)
+	}
+	return t.streamable
+}
+
+func (t *mcpHTTPTransports) serveStreamable(w http.ResponseWriter, r *http.Request) {
+	if t.streamableProxy == nil {
 		http.NotFound(w, r)
+		return
+	}
+	if t.lifetime.Err() != nil {
+		http.Error(w, "MCP transport is shutting down", http.StatusServiceUnavailable)
 		return
 	}
 	var sessionCtx context.Context
@@ -59,7 +82,12 @@ func (t *mcpHTTPTransports) serveStreamable(w http.ResponseWriter, r *http.Reque
 			return
 		}
 	}
-	t.serve(w, r, t.streamable, sessionCtx)
+	handler := t.streamableHandler()
+	if handler == nil {
+		http.Error(w, "MCP transport is shutting down", http.StatusServiceUnavailable)
+		return
+	}
+	t.serve(w, r, handler, sessionCtx)
 }
 
 func (t *mcpHTTPTransports) serveSSE(w http.ResponseWriter, r *http.Request) {
@@ -97,10 +125,15 @@ func (t *mcpHTTPTransports) serve(w http.ResponseWriter, r *http.Request, handle
 
 func (t *mcpHTTPTransports) shutdown(ctx context.Context) error {
 	t.cancel()
-	var err error
-	if t.streamable != nil {
+	t.streamableMu.Lock()
+	streamable := t.streamable
+	t.streamableMu.Unlock()
+	if t.sessions != nil {
 		t.sessions.clear()
-		err = t.streamable.Shutdown(ctx)
+	}
+	var err error
+	if streamable != nil {
+		err = streamable.Shutdown(ctx)
 	}
 	if t.sse != nil {
 		err = errors.Join(err, t.sse.Shutdown(ctx))

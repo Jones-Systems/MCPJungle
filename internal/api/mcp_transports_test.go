@@ -2,8 +2,10 @@ package api
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -88,13 +90,18 @@ func TestInboundMCPIdleExpirationTerminatesSessionAndStream(t *testing.T) {
 
 func newTransportTestGateway(t *testing.T, upstreamURL string) (*Server, string) {
 	t.Helper()
+	upstream, err := model.NewStreamableHTTPServer("fixture", "", upstreamURL, "", nil, types.SessionModeStateful)
+	require.NoError(t, err)
+	return transportTestGatewayFor(t, upstream)
+}
+
+func transportTestGatewayFor(t *testing.T, upstream *model.McpServer) (*Server, string) {
+	t.Helper()
 	setup := testhelpers.SetupTestDB(t)
 	t.Cleanup(setup.Cleanup)
 	sql, err := setup.DB.DB()
 	require.NoError(t, err)
 	sql.SetMaxOpenConns(1)
-	upstream, err := model.NewStreamableHTTPServer("fixture", "", upstreamURL, "", nil, types.SessionModeStateful)
-	require.NoError(t, err)
 	require.NoError(t, setup.DB.Create(upstream).Error)
 	require.NoError(t, setup.DB.Create(&model.Tool{
 		Name: "call", ServerID: upstream.ID, Enabled: true, InputSchema: datatypes.JSON(`{"type":"object"}`),
@@ -123,6 +130,101 @@ func newTransportTestGateway(t *testing.T, upstreamURL string) (*Server, string)
 	require.NoError(t, gateway.InitDev())
 	t.Cleanup(func() { require.NoError(t, gateway.Shutdown(context.Background())) })
 	return gateway, resourceURI
+}
+
+func TestLegacySSECallCanceledOnTransportRetirement(t *testing.T) {
+	for _, scope := range []string{"group deletion", "gateway shutdown"} {
+		t.Run(scope, func(t *testing.T) {
+			entered := make(chan struct{})
+			canceled := make(chan struct{})
+			release := make(chan struct{})
+			upstream := mcpserver.NewSSEServer(mcpserver.NewMCPServer("upstream", "1"))
+			upstreamHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					body, err := io.ReadAll(r.Body)
+					var message struct{ Method string }
+					if err != nil || json.Unmarshal(body, &message) != nil {
+						http.Error(w, "invalid fixture request", http.StatusBadRequest)
+						return
+					}
+					if message.Method == "tools/call" {
+						close(entered)
+						select {
+						case <-r.Context().Done():
+							close(canceled)
+						case <-release:
+						}
+						return
+					}
+					r.Body = io.NopCloser(bytes.NewReader(body))
+				}
+				upstream.ServeHTTP(w, r)
+			}))
+			t.Cleanup(upstreamHTTP.Close)
+			// End the fixture even if the gateway leaves its worker detached.
+			defer close(release)
+			record, err := model.NewSSEServer("fixture", "", upstreamHTTP.URL+"/sse", "", types.SessionModeStateless)
+			require.NoError(t, err)
+			gateway, _ := transportTestGatewayFor(t, record)
+			clientHTTP := httptest.NewServer(gateway.Router())
+			t.Cleanup(clientHTTP.Close)
+
+			const group = "legacy"
+			path := ""
+			if scope == "group deletion" {
+				require.NoError(t, gateway.toolGroupService.CreateToolGroup(&model.ToolGroup{
+					Name: group, IncludedTools: datatypes.JSON(`["fixture__call"]`),
+				}))
+				path = "/v0/groups/" + group
+			}
+			stream := openInboundStream(t, clientHTTP, path+"/sse", "")
+			events := bufio.NewReader(stream.Body)
+			event, err := events.ReadString('\n')
+			require.NoError(t, err)
+			require.Contains(t, event, "event: endpoint")
+			data, err := events.ReadString('\n')
+			require.NoError(t, err)
+			endpoint := strings.TrimSpace(strings.TrimPrefix(data, "data:"))
+			require.Contains(t, endpoint, path+"/message?sessionId=")
+			require.Equal(t, http.StatusAccepted, mcpHTTPPost(gateway.Router(), endpoint, "", mcpInitializeMessage).Code)
+			for {
+				line, err := events.ReadString('\n')
+				require.NoError(t, err)
+				if strings.HasPrefix(line, "data:") {
+					require.Contains(t, line, `"serverInfo"`)
+					break
+				}
+			}
+			const call = `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fixture__call"}}`
+			require.Equal(t, http.StatusAccepted, mcpHTTPPost(gateway.Router(), endpoint, "", call).Code)
+
+			select {
+			case <-entered:
+			case <-time.After(3 * time.Second):
+				t.Fatal("the detached call did not reach the stateless upstream")
+			}
+			if scope == "group deletion" {
+				require.NoError(t, gateway.toolGroupService.DeleteToolGroup(group))
+			} else {
+				require.NoError(t, gateway.Shutdown(context.Background()))
+			}
+			select {
+			case <-canceled:
+			case <-time.After(2 * time.Second):
+				t.Fatal("the detached upstream call survived SSE transport retirement")
+			}
+		})
+	}
+}
+
+func TestUnusedStreamableTransportDoesNotStartSweeper(t *testing.T) {
+	gateway, _ := newTransportTestGateway(t, "http://localhost/fixture")
+	transports := gateway.proxyTransports
+	require.Nil(t, transports.streamable)
+	require.NoError(t, gateway.Shutdown(context.Background()))
+	response := mcpHTTPPost(gateway.Router(), "/mcp", "", mcpInitializeMessage)
+	require.Equal(t, http.StatusServiceUnavailable, response.Code)
+	require.Nil(t, transports.streamable)
 }
 
 func TestToolGroupTransportLifetimeFollowsLiveGroup(t *testing.T) {

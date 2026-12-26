@@ -13,6 +13,7 @@ import (
 
 	"github.com/mark3labs/mcp-go/client"
 	"github.com/mark3labs/mcp-go/client/transport"
+	protocol "github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/mcpjungle/mcpjungle/internal/model"
 	"github.com/mcpjungle/mcpjungle/pkg/apierrors"
@@ -106,12 +107,12 @@ func TestStatefulSSEOutlivesInitialCallerAndCancelsOnClose(t *testing.T) {
 	require.NoError(t, err)
 	defer next.closeIfApplicable()
 	require.Same(t, first.client, next.client)
-	require.NoError(t, next.client.Ping(ctx))
+	require.NoError(t, next.managed.Client.Ping(ctx))
 	require.EqualValues(t, 1, streams.Load())
 
 	blockNextRequest.Store(true)
 	pingDone := make(chan error, 1)
-	go func() { pingDone <- next.client.Ping(ctx) }()
+	go func() { pingDone <- next.managed.Client.Ping(ctx) }()
 	select {
 	case <-blockedRequest:
 	case <-ctx.Done():
@@ -291,9 +292,183 @@ func TestSessionReopensWhenServerIDChanges(t *testing.T) {
 	require.Zero(t, fixtures[1].closeCalls)
 }
 
+func TestSessionRejectsReusedRegistrationID(t *testing.T) {
+	m, db := registrationService(t)
+	old, err := model.NewStdioServer("reused", "", "fixture", nil, nil, types.SessionModeStateful)
+	require.NoError(t, err)
+	old.CreatedAt = time.Now().Add(-time.Hour).UTC()
+	require.NoError(t, db.Create(old).Error)
+
+	var created []*registrationFixtureTransport
+	m.sessionManager.createSessionFunc = func(context.Context, *model.McpServer, int) (*client.Client, error) {
+		fixture := &registrationFixtureTransport{}
+		created = append(created, fixture)
+		return client.NewClient(fixture), nil
+	}
+	ctx := context.Background()
+	first, err := m.sessionManager.GetOrCreateSession(ctx, old)
+	require.NoError(t, err)
+	require.NoError(t, db.Unscoped().Delete(old).Error)
+	replacement := *old
+	replacement.CreatedAt = old.CreatedAt.Add(time.Minute)
+	require.NoError(t, db.Create(&replacement).Error) // Explicitly reproduce SQLite primary key reuse.
+
+	_, err = m.getSession(ctx, old)
+	require.ErrorIs(t, err, apierrors.ErrNotFound)
+	fresh, err := m.getSession(ctx, &replacement)
+	require.NoError(t, err)
+	defer fresh.closeIfApplicable()
+	require.NotSame(t, first, fresh.client)
+	require.Len(t, created, 2)
+	require.Equal(t, 1, created[0].closeCalls)
+}
+
+type observedSessionWait struct {
+	context.Context
+	waiting func()
+}
+
+func (ctx observedSessionWait) Done() <-chan struct{} {
+	ctx.waiting()
+	return ctx.Context.Done()
+}
+
+func TestStatefulWaiterRetriesAfterOpeningCallerCancels(t *testing.T) {
+	sm := NewSessionManager(&SessionManagerConfig{})
+	defer sm.Shutdown()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	firstCtx, cancelFirst := context.WithCancel(ctx)
+	defer cancelFirst()
+	entered, waiting := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	sm.createSessionFunc = func(ctx context.Context, _ *model.McpServer, _ int) (*client.Client, error) {
+		if calls.Add(1) == 1 {
+			close(entered)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return client.NewClient(&registrationFixtureTransport{}), nil
+	}
+	record := &model.McpServer{Name: "shared", SessionMode: types.SessionModeStateful}
+	opener := make(chan error, 1)
+	go func() {
+		_, err := sm.GetOrCreateSession(firstCtx, record)
+		opener <- err
+	}()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("the first request did not begin initialization")
+	}
+	observeWait := sync.OnceFunc(func() { close(waiting) })
+	admit := func(ctx context.Context, record *model.McpServer) (context.Context, func(error), error) {
+		openCtx, finish, err := sm.beginStart(ctx, record)
+		return observedSessionWait{Context: openCtx, waiting: observeWait}, finish, err
+	}
+	waiter := make(chan error, 1)
+	go func() {
+		session, err := sm.acquireManaged(ctx, record, admit, nil)
+		if session != nil {
+			sm.release(session)
+		}
+		waiter <- err
+	}()
+	select {
+	case <-waiting:
+	case <-ctx.Done():
+		t.Fatal("the second caller did not wait for the shared initialization")
+	}
+	cancelFirst()
+	require.ErrorIs(t, <-opener, context.Canceled)
+	require.NoError(t, <-waiter)
+	require.EqualValues(t, 2, calls.Load())
+}
+
+func TestStatelessHandoffStaysLeasedUntilCleanup(t *testing.T) {
+	upstream := server.NewMCPServer("upstream", "1")
+	var calls atomic.Int32
+	upstream.AddTool(protocol.NewTool("count"), func(context.Context, protocol.CallToolRequest) (*protocol.CallToolResult, error) {
+		calls.Add(1)
+		return protocol.NewToolResultText("called"), nil
+	})
+	httpServer := httptest.NewServer(server.NewStreamableHTTPServer(upstream))
+	defer httpServer.Close()
+	m, db := registrationService(t)
+	record, err := model.NewStreamableHTTPServer("stateless", "", httpServer.URL, "", nil, types.SessionModeStateless)
+	require.NoError(t, err)
+	require.NoError(t, db.Create(record).Error)
+	require.NoError(t, db.Create(&model.RegistrationLifecycle{Name: record.Name, ServerID: record.ID, State: "ready"}).Error)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	session, err := m.getSession(ctx, record)
+	require.NoError(t, err)
+	closeSession := sync.OnceFunc(session.closeIfApplicable)
+	defer closeSession()
+
+	retired := make(chan struct{})
+	var retireErr error
+	go func() {
+		retireErr = m.DeregisterMcpServerContext(ctx, record.Name)
+		close(retired)
+	}()
+	require.Eventually(t, func() bool {
+		select {
+		case <-retired:
+			return true
+		default:
+		}
+		m.sessionManager.mu.RLock()
+		defer m.sessionManager.mu.RUnlock()
+		return m.sessionManager.closing[record.Name] != nil
+	}, 3*time.Second, time.Millisecond)
+	request := protocol.CallToolRequest{}
+	request.Params.Name = "count"
+	_, err = session.client.CallTool(ctx, request)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Zero(t, calls.Load())
+	select {
+	case <-retired:
+		t.Fatal("retirement returned before stateless cleanup")
+	default:
+	}
+	closeSession()
+	select {
+	case <-retired:
+		require.NoError(t, retireErr)
+	case <-ctx.Done():
+		t.Fatal("retirement did not complete after stateless cleanup")
+	}
+}
+
+func TestShutdownReportsGenuineSessionCloseFailure(t *testing.T) {
+	sm := NewSessionManager(&SessionManagerConfig{})
+	fixture := &registrationFixtureTransport{closeErr: transport.ErrChildShutdownTimeout}
+	sm.sessions["failed"] = &ManagedSession{ServerName: "failed", Client: client.NewClient(fixture)}
+	m := &MCPService{sessionManager: sm}
+	require.ErrorIs(t, m.ShutdownWithError(context.Background()), transport.ErrChildShutdownTimeout)
+	require.ErrorIs(t, sm.Shutdown(), transport.ErrChildShutdownTimeout)
+	require.Equal(t, 1, fixture.closeCalls)
+}
+
+func TestLegacyDeregisterReportsSessionCloseFailure(t *testing.T) {
+	m, db := registrationService(t)
+	record, err := model.NewStdioServer("legacy-close", "", "fixture", nil, nil, types.SessionModeStateful)
+	require.NoError(t, err)
+	require.NoError(t, db.Create(record).Error)
+	fixture := &registrationFixtureTransport{closeErr: transport.ErrChildShutdownTimeout}
+	m.sessionManager.sessions[record.Name] = &ManagedSession{ServerName: record.Name, Client: client.NewClient(fixture)}
+	require.ErrorIs(t, m.DeregisterMcpServer(record.Name), transport.ErrChildShutdownTimeout)
+	_, err = m.GetMcpServer(record.Name)
+	require.ErrorIs(t, err, apierrors.ErrNotFound)
+	require.ErrorIs(t, m.ShutdownWithError(context.Background()), transport.ErrChildShutdownTimeout)
+	require.Equal(t, 1, fixture.closeCalls)
+}
+
 func TestIdleSweepRespectsActiveLeaseAndRefreshesOnRelease(t *testing.T) {
 	sm := NewSessionManager(&SessionManagerConfig{IdleTimeoutSec: 30})
 	defer sm.Shutdown()
+	require.Nil(t, sm.cleanupDone)
 	fixture := &registrationFixtureTransport{}
 	sm.createSessionFunc = func(context.Context, *model.McpServer, int) (*client.Client, error) {
 		return client.NewClient(fixture), nil
@@ -303,6 +478,7 @@ func TestIdleSweepRespectsActiveLeaseAndRefreshesOnRelease(t *testing.T) {
 	session, err := m.getSession(context.Background(), record)
 	require.NoError(t, err)
 	defer session.closeIfApplicable()
+	require.NotNil(t, sm.cleanupDone)
 
 	age := func() {
 		sm.mu.Lock()
@@ -319,4 +495,10 @@ func TestIdleSweepRespectsActiveLeaseAndRefreshesOnRelease(t *testing.T) {
 	sm.cleanupIdleSessions()
 	require.Equal(t, 1, fixture.closeCalls)
 	require.False(t, sm.HasSession(record.Name))
+	require.NoError(t, sm.Shutdown())
+	select {
+	case <-sm.cleanupDone:
+	default:
+		t.Fatal("session sweeper remained active after shutdown")
+	}
 }

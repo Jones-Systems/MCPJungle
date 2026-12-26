@@ -4,6 +4,7 @@ package mcp
 import (
 	"context"
 	"fmt"
+	"log"
 	"sync"
 	"time"
 
@@ -112,14 +113,24 @@ func NewMCPService(c *ServiceConfig) (*MCPService, error) {
 	return s, nil
 }
 
-// Shutdown closes stateful sessions only after registration workers drain successfully.
+// Shutdown drains workers and sessions for callers without a shutdown context.
 func (m *MCPService) Shutdown() {
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Second)
 	defer cancel()
+	if err := m.ShutdownWithError(ctx); err != nil {
+		log.Printf("[MCPService] %v", err)
+	}
+}
+
+// ShutdownWithError drains registration workers before closing upstream sessions.
+func (m *MCPService) ShutdownWithError(ctx context.Context) error {
 	if err := m.ShutdownRegistrations(ctx); err != nil {
-		return
+		return fmt.Errorf("registration drain failed: %w", err)
 	}
 	if m.sessionManager != nil {
-		m.sessionManager.Shutdown()
+		if err := m.sessionManager.shutdown(ctx); err != nil {
+			return fmt.Errorf("session drain failed: %w", err)
+		}
 	}
+	return nil
 }

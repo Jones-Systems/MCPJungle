@@ -23,11 +23,12 @@ const (
 
 // ManagedSession represents a persistent connection to an MCP server.
 type ManagedSession struct {
-	ServerName string
-	ServerID   uint
-	Client     *client.Client
-	CreatedAt  time.Time
-	LastUsedAt time.Time
+	ServerName      string
+	ServerID        uint
+	ServerCreatedAt time.Time
+	Client          *client.Client
+	CreatedAt       time.Time
+	LastUsedAt      time.Time
 
 	cancel   context.CancelFunc
 	inFlight int // guarded by SessionManager.mu
@@ -43,6 +44,8 @@ type sessionTransition struct {
 	err  error // written before done is closed
 }
 
+var errRetrySessionOpen = errors.New("session opening caller canceled")
+
 type replacedManagedSession struct{ session *ManagedSession }
 
 func (e *replacedManagedSession) Error() string {
@@ -51,7 +54,7 @@ func (e *replacedManagedSession) Error() string {
 
 type sessionAdmission func(context.Context, *model.McpServer) (context.Context, func(error), error)
 
-// SessionManager manages persistent connections to MCP servers configured in stateful mode.
+// SessionManager caches stateful connections and tracks stateless calls until cleanup.
 type SessionManager struct {
 	mu sync.RWMutex
 
@@ -65,7 +68,7 @@ type SessionManager struct {
 	db                *gorm.DB
 	idleTimeoutSec    int
 	initReqTimeoutSec int
-	cleanupTicker     *time.Ticker
+	cleanupDone       chan struct{}
 	cleanupStopChan   chan struct{}
 	createSessionFunc func(ctx context.Context, s *model.McpServer, initReqTimeoutSec int) (*client.Client, error)
 }
@@ -99,15 +102,11 @@ func NewSessionManager(cfg *SessionManagerConfig) *SessionManager {
 		initReqTimeoutSec: cfg.InitReqTimeoutSec,
 		cleanupStopChan:   make(chan struct{}),
 	}
-	if idleTimeout > 0 {
-		sm.startCleanupRoutine()
-	}
 	return sm
 }
 
 // beginStart reserves an opening before the registration gate is released.
-// Retirement can cancel and wait for all outstanding opens for this name,
-// including stateless opens that would otherwise have no cached session.
+// Stateless calls keep this reservation through the RPC and connection cleanup.
 func (sm *SessionManager) beginStart(ctx context.Context, server *model.McpServer) (context.Context, func(error), error) {
 	name := server.Name
 	sm.mu.Lock()
@@ -174,6 +173,10 @@ func (sm *SessionManager) acquireManaged(
 			}
 		}
 		finish(nil) // acquire records initialization cleanup failures.
+		if errors.Is(err, errRetrySessionOpen) {
+			// Recheck admission before starting work on behalf of a surviving caller.
+			continue
+		}
 
 		var replaced *replacedManagedSession
 		if !errors.As(err, &replaced) {
@@ -201,7 +204,7 @@ func (sm *SessionManager) acquire(ctx context.Context, server *model.McpServer) 
 			return nil, err
 		}
 		if session := sm.sessions[name]; session != nil {
-			if server.ID != 0 && server.ID != session.ServerID {
+			if !matchesRegistration(server, session.ServerID, session.ServerCreatedAt) {
 				sm.mu.Unlock()
 				return nil, &replacedManagedSession{session: session}
 			}
@@ -227,7 +230,9 @@ func (sm *SessionManager) acquire(ctx context.Context, server *model.McpServer) 
 
 func (sm *SessionManager) initialize(ctx context.Context, server *model.McpServer, pending *sessionTransition) (*ManagedSession, error) {
 	sessionCtx, cancel := context.WithCancel(context.Background())
-	session := &ManagedSession{ServerName: server.Name, ServerID: server.ID, cancel: cancel}
+	session := &ManagedSession{
+		ServerName: server.Name, ServerID: server.ID, ServerCreatedAt: server.CreatedAt, cancel: cancel,
+	}
 	var err error
 	if sm.createSessionFunc != nil {
 		session.Client, err = sm.createSessionFunc(ctx, server, sm.initReqTimeoutSec)
@@ -236,8 +241,9 @@ func (sm *SessionManager) initialize(ctx context.Context, server *model.McpServe
 	}
 
 	sm.mu.Lock()
+	openerCanceled := ctx.Err()
 	if err == nil {
-		err = ctx.Err()
+		err = openerCanceled
 	}
 	if err != nil {
 		sm.mu.Unlock()
@@ -251,8 +257,14 @@ func (sm *SessionManager) initialize(ctx context.Context, server *model.McpServe
 		session.CreatedAt, session.LastUsedAt = now, now
 		session.inFlight = 1
 		sm.sessions[server.Name] = session
+		if sm.idleTimeoutSec > 0 && sm.cleanupDone == nil {
+			sm.startCleanupRoutineLocked()
+		}
 	}
 	pending.err = err
+	if openerCanceled != nil && !sm.stopped && sm.closing[server.Name] == nil && sm.closeFailures[server.Name] == nil {
+		pending.err = errRetrySessionOpen
+	}
 	delete(sm.creating, server.Name)
 	close(pending.done)
 	sm.mu.Unlock()
@@ -413,6 +425,10 @@ func (sm *SessionManager) InvalidateSessionIfMatch(serverName string, failingCli
 }
 
 func (sm *SessionManager) CloseAllSessions() error {
+	return sm.closeAllSessions(context.Background())
+}
+
+func (sm *SessionManager) closeAllSessions(ctx context.Context) error {
 	sm.mu.RLock()
 	names := make(map[string]struct{}, len(sm.sessions))
 	for name := range sm.sessions {
@@ -431,19 +447,37 @@ func (sm *SessionManager) CloseAllSessions() error {
 
 	var err error
 	for name := range names {
-		err = errors.Join(err, sm.CloseSession(name))
+		err = errors.Join(err, sm.closeSession(ctx, name, nil))
 	}
 	return err
 }
 
-func (sm *SessionManager) Shutdown() {
+func (sm *SessionManager) Shutdown() error {
+	return sm.shutdown(context.Background())
+}
+
+func (sm *SessionManager) shutdown(ctx context.Context) error {
 	sm.mu.Lock()
 	if !sm.stopped {
 		sm.stopped = true
 		close(sm.cleanupStopChan)
+		for _, starts := range sm.starts {
+			for start := range starts {
+				start.cancel()
+			}
+		}
 	}
+	cleanupDone := sm.cleanupDone
 	sm.mu.Unlock()
-	_ = sm.CloseAllSessions()
+	err := sm.closeAllSessions(ctx)
+	if cleanupDone != nil {
+		select {
+		case <-cleanupDone:
+		case <-ctx.Done():
+			err = errors.Join(err, ctx.Err())
+		}
+	}
+	return err
 }
 
 func (sm *SessionManager) HasSession(serverName string) bool {
@@ -459,13 +493,16 @@ func (sm *SessionManager) SessionCount() int {
 	return len(sm.sessions)
 }
 
-func (sm *SessionManager) startCleanupRoutine() {
-	sm.cleanupTicker = time.NewTicker(time.Duration(sessionCleanupIntervalSec) * time.Second)
+func (sm *SessionManager) startCleanupRoutineLocked() {
+	done := make(chan struct{})
+	sm.cleanupDone = done
+	ticker := time.NewTicker(time.Duration(sessionCleanupIntervalSec) * time.Second)
 	go func() {
-		defer sm.cleanupTicker.Stop()
+		defer close(done)
+		defer ticker.Stop()
 		for {
 			select {
-			case <-sm.cleanupTicker.C:
+			case <-ticker.C:
 				sm.cleanupIdleSessions()
 			case <-sm.cleanupStopChan:
 				return

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"regexp"
+	"slices"
 	"sort"
 	"sync"
 
@@ -32,6 +33,18 @@ var ValidGroupName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]*$`)
 type groupMCPServers struct {
 	streamable *server.MCPServer
 	sse        *server.MCPServer
+}
+
+// An existing group can keep selectors for upstreams that have been removed.
+// Resolve the rest so edits can preserve disabled tools while clearing stale selectors.
+type existingGroupToolResolver struct{ model.ToolResolver }
+
+func (r existingGroupToolResolver) ListToolsByServer(name string) ([]model.Tool, error) {
+	tools, err := r.ToolResolver.ListToolsByServer(name)
+	if errors.Is(err, apierrors.ErrNotFound) {
+		return nil, nil
+	}
+	return tools, err
 }
 
 // ToolGroupService provides methods to manage tool groups and their associated MCP proxy servers.
@@ -143,17 +156,24 @@ func (s *ToolGroupService) UpdateToolGroup(name string, updatedGroup *model.Tool
 		return nil, fmt.Errorf("failed to retrieve the tool group: %w", err)
 	}
 
-	// determine which tools were added or removed from the group
-	oldToolNames, err := oldGroup.ResolveEffectiveTools(s.mcpService)
-	if err != nil {
-		return nil, fmt.Errorf("failed to resolve effective tools of original group: %w", err)
-	}
 	updatedToolNames, err := updatedGroup.ResolveEffectiveTools(s.mcpService)
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve effective tools of the updated group: %w", err)
 	}
 
-	toolsAdded, toolsRemoved := util.DiffTools(oldToolNames, updatedToolNames)
+	proxies, exists := s.groups[name]
+	if !exists {
+		return nil, fmt.Errorf("MCP server for tool group %s does not exist", name)
+	}
+	streamableTools, sseTools := proxies.streamable.ListTools(), proxies.sse.ListTools()
+	liveTools := make([]string, 0, len(streamableTools)+len(sseTools))
+	for toolName := range streamableTools {
+		liveTools = append(liveTools, toolName)
+	}
+	for toolName := range sseTools {
+		liveTools = append(liveTools, toolName)
+	}
+	toolsAdded, toolsRemoved := util.DiffTools(liveTools, updatedToolNames)
 
 	configChanged := updatedGroup.Description != oldGroup.Description ||
 		!bytes.Equal(updatedGroup.IncludedTools, oldGroup.IncludedTools) ||
@@ -163,18 +183,19 @@ func (s *ToolGroupService) UpdateToolGroup(name string, updatedGroup *model.Tool
 		return oldGroup, nil
 	}
 
-	// determine the changes to make to the tool group's proxy MCP server instances (normal + SSE)
-	// all changes are ultimately made at the end of this method to avoid inconsistent state in case of errors.
-	proxies, exists := s.groups[name]
-	if !exists {
-		return nil, fmt.Errorf("MCP server for tool group %s does not exist", name)
+	oldToolNames, err := oldGroup.ResolveEffectiveTools(existingGroupToolResolver{s.mcpService})
+	if err != nil {
+		return nil, fmt.Errorf("failed to resolve effective tools of original group: %w", err)
 	}
 
-	// tools added to the group must be added to its MCP server instances
 	var sseToolsToAdd, normalToolsToAdd []mcpgo.Tool
 	for _, toolName := range toolsAdded {
 		tool, exists := s.mcpService.GetToolInstance(toolName)
 		if !exists {
+			if slices.Contains(oldToolNames, toolName) {
+				// A retained selector may refer to a tool that is currently disabled.
+				continue
+			}
 			return nil, fmt.Errorf("tool %s does not exist or is disabled: %w", toolName, apierrors.ErrInvalidInput)
 		}
 
@@ -189,20 +210,8 @@ func (s *ToolGroupService) UpdateToolGroup(name string, updatedGroup *model.Tool
 			normalToolsToAdd = append(normalToolsToAdd, tool)
 		}
 	}
-
-	// tools removed from the group must be removed from its MCP server instances
-	var sseToolsToRemove, normalToolsToRemove []string
-	for _, toolName := range toolsRemoved {
-		parentServer, err := s.mcpService.GetToolParentServer(toolName)
-		if err != nil {
-			return nil, fmt.Errorf("failed to get parent MCP server of the tool %s: %w", toolName, err)
-		}
-
-		if parentServer.Transport == types.TransportSSE {
-			sseToolsToRemove = append(sseToolsToRemove, toolName)
-		} else {
-			normalToolsToRemove = append(normalToolsToRemove, toolName)
-		}
+	if !configChanged && len(normalToolsToAdd) == 0 && len(sseToolsToAdd) == 0 && len(toolsRemoved) == 0 {
+		return oldGroup, nil
 	}
 
 	// Persist selector edits even if they leave today's catalog unchanged.
@@ -217,11 +226,9 @@ func (s *ToolGroupService) UpdateToolGroup(name string, updatedGroup *model.Tool
 		return nil, fmt.Errorf("failed to update tool group in DB: %w", err)
 	}
 
-	if len(normalToolsToRemove) > 0 {
-		proxies.streamable.DeleteTools(normalToolsToRemove...)
-	}
-	if len(sseToolsToRemove) > 0 {
-		proxies.sse.DeleteTools(sseToolsToRemove...)
+	if len(toolsRemoved) > 0 {
+		proxies.streamable.DeleteTools(toolsRemoved...)
+		proxies.sse.DeleteTools(toolsRemoved...)
 	}
 
 	for _, tool := range normalToolsToAdd {
@@ -414,6 +421,10 @@ func (s *ToolGroupService) handleToolDeletion(tools ...string) {
 // handleToolAddition is a callback that is called when a tool is added or (re)enabled in mcpjungle.
 // this callback adds the new tool to MCP proxy servers of all groups that include it.
 func (s *ToolGroupService) handleToolAddition(newTool string) error {
+	// Keep membership resolution and publication on the same group instance.
+	s.groupsMu.Lock()
+	defer s.groupsMu.Unlock()
+
 	// get all tool groups from the database
 	groups, err := s.ListToolGroups()
 	if err != nil {
@@ -424,7 +435,7 @@ func (s *ToolGroupService) handleToolAddition(newTool string) error {
 	groupsToUpdate := make([]string, 0, len(groups))
 	for i := range groups {
 		name := groups[i].Name
-		groupTools, err := groups[i].ResolveEffectiveTools(s.mcpService)
+		groupTools, err := groups[i].ResolveEffectiveTools(existingGroupToolResolver{s.mcpService})
 		if err != nil {
 			return fmt.Errorf("failed to resolve effective tools for group %s: %w", name, err)
 		}
@@ -449,10 +460,6 @@ func (s *ToolGroupService) handleToolAddition(newTool string) error {
 	if err != nil {
 		return fmt.Errorf("failed to get parent MCP server of the tool %s: %w", newTool, err)
 	}
-
-	// add the new tool instance to all relevant MCP proxy servers
-	s.groupsMu.RLock()
-	defer s.groupsMu.RUnlock()
 
 	for _, name := range groupsToUpdate {
 		proxies, exists := s.groups[name]
