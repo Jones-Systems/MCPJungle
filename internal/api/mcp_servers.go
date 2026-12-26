@@ -146,7 +146,7 @@ func (s *Server) deregisterServerHandler() gin.HandlerFunc {
 		name := c.Param("name")
 
 		if err := s.mcpService.DeregisterMcpServerContext(c.Request.Context(), name); err != nil {
-			handleServiceError(c, err)
+			registrationContractError(c, err)
 			return
 		}
 

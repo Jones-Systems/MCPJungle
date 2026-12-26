@@ -21,6 +21,7 @@ import (
 	"github.com/mcpjungle/mcpjungle/internal/service/config"
 	"github.com/mcpjungle/mcpjungle/internal/service/mcp"
 	"github.com/mcpjungle/mcpjungle/internal/telemetry"
+	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
 
@@ -67,6 +68,7 @@ func registrationAPIFixture(t *testing.T, guard bool, seeds ...func(*gorm.DB)) *
 	router.POST("/api/v0/servers", s.registerServerHandler())
 	router.POST("/api/v0/servers/:name/resolve", s.resolveRegistrationHandler())
 	router.DELETE("/api/v0/servers/:name", s.deregisterServerHandler())
+	router.DELETE("/api/dashboard/servers/:name", s.dashboardDeleteServerHandler())
 	return router
 }
 func registrationAPIRequest(router *gin.Engine, method, path, body string) *httptest.ResponseRecorder {
@@ -120,6 +122,44 @@ func TestRegistrationResolveRetiresAbsentNameBeforeAnyCreate(t *testing.T) {
 		t.Fatal("delete removed tombstone")
 	}
 }
+
+func TestRegistrationDeleteResponses(t *testing.T) {
+	router := registrationAPIFixture(t, true, func(db *gorm.DB) {
+		require.NoError(t, db.Create(&[]model.RegistrationLifecycle{
+			{Name: "pending", State: "reserved", Fenced: true, CleanupPending: true, Definition: "private"},
+			{Name: "broken", State: "ready", Fenced: true},
+			{Name: "retired", State: "retired", Fenced: true},
+		}).Error)
+		require.NoError(t, db.Exec(`CREATE TRIGGER reject_cleanup BEFORE UPDATE OF cleanup_pending ON registration_lifecycles
+			WHEN OLD.name = 'broken' BEGIN SELECT RAISE(ABORT, 'fixture cleanup_pending write failed'); END`).Error)
+	})
+	for _, path := range []string{"/api/v0/servers/", "/api/dashboard/servers/"} {
+		t.Run(path, func(t *testing.T) {
+			remove := func(name string) *httptest.ResponseRecorder {
+				return registrationAPIRequest(router, http.MethodDelete, path+name, "")
+			}
+			failed := remove("broken")
+			require.Equal(t, http.StatusInternalServerError, failed.Code)
+			require.Contains(t, failed.Body.String(), "fixture cleanup_pending write failed")
+			require.Equal(t, http.StatusNotFound, remove("missing").Code)
+			require.Equal(t, http.StatusBadRequest, remove("bad__name").Code)
+
+			success := remove("retired")
+			if path == "/api/v0/servers/" {
+				require.Equal(t, http.StatusNoContent, success.Code)
+				require.Empty(t, success.Body.String())
+			} else {
+				require.Equal(t, http.StatusOK, success.Code)
+				require.JSONEq(t, `{"deleted":true}`, success.Body.String())
+			}
+
+			pending := remove("pending")
+			require.Equal(t, http.StatusConflict, pending.Code)
+			require.JSONEq(t, `{"error":"cleanup_pending"}`, pending.Body.String())
+		})
+	}
+}
+
 func TestRegistrationContractRejectsAmbiguityAndForce(t *testing.T) {
 	r := registrationAPIFixture(t, true)
 	for _, body := range []string{`{"name":"x","name":"x","transport":"stdio","command":"/bin/a"}`, `{"name":"x","transport":"stdio","command":"/bin/a","unknown":null}`, `{"name":"x","transport":"stdio","command":"relative"}`} {
