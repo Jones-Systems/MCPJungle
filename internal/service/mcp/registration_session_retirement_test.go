@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func TestDeregisterCanceledDuringSessionRetirement(t *testing.T) {
@@ -101,6 +103,80 @@ func TestDeregisterCanceledDuringSessionRetirement(t *testing.T) {
 				require.NoError(t, err)
 				require.NotNil(t, row)
 				require.Equal(t, "retired", row.State)
+			}
+			require.Equal(t, 1, fixture.closeCalls)
+		})
+	}
+}
+
+func TestRegistrationReconcilesSessionCleanupAfterStorageFailure(t *testing.T) {
+	for _, shutdown := range []bool{false, true} {
+		name := "retry after recovery"
+		if shutdown {
+			name = "shutdown while storage is unavailable"
+		}
+		t.Run(name, func(t *testing.T) {
+			m, input, fixture := registrationSessionCleanupFixture(t)
+			guard, stop := context.WithTimeout(context.Background(), 5*time.Second)
+			defer stop()
+			ctx, cancel := context.WithCancel(guard)
+			defer cancel()
+			closing, release := make(chan struct{}), make(chan struct{})
+			releaseClose := sync.OnceFunc(func() { close(release) })
+			defer releaseClose()
+			fixture.afterClose = func() {
+				close(closing)
+				<-release
+			}
+
+			storageErr := errors.New("fixture could not clear cleanup_pending")
+			var failClear atomic.Bool
+			failClear.Store(true)
+			failed := make(chan struct{})
+			notifyFailure := sync.OnceFunc(func() { close(failed) })
+			require.NoError(t, m.db.Callback().Update().Before("gorm:update").Register("fixture:fail_cleanup_clear", func(tx *gorm.DB) {
+				if tx.Statement.Schema == nil || tx.Statement.Schema.Name != "RegistrationLifecycle" {
+					return
+				}
+				updates, _ := tx.Statement.Dest.(map[string]any)
+				pending, ok := updates["cleanup_pending"].(bool)
+				if ok && !pending && failClear.Load() {
+					tx.AddError(storageErr)
+					notifyFailure()
+				}
+			}))
+
+			finished := make(chan error, 1)
+			go func() { finished <- m.DeregisterMcpServerContext(ctx, input.Name) }()
+			select {
+			case <-closing:
+			case <-guard.Done():
+				t.Fatal("deregistration did not reach the blocked client close")
+			}
+			cancel()
+			select {
+			case err := <-finished:
+				require.ErrorIs(t, err, context.Canceled)
+			case <-guard.Done():
+				t.Fatal("canceled deregistration did not return")
+			}
+			releaseClose()
+			select {
+			case <-failed:
+			case <-guard.Done():
+				t.Fatal("reconciliation did not attempt to clear cleanup_pending")
+			}
+
+			if shutdown {
+				require.ErrorIs(t, m.ShutdownRegistrations(guard), storageErr)
+			} else {
+				failClear.Store(false)
+				require.NoError(t, m.DeregisterMcpServerContext(guard, input.Name))
+				row, err := m.lifecycle(guard, input.Name)
+				require.NoError(t, err)
+				require.NotNil(t, row)
+				require.Equal(t, "retired", row.State)
+				require.False(t, row.CleanupPending)
 			}
 			require.Equal(t, 1, fixture.closeCalls)
 		})

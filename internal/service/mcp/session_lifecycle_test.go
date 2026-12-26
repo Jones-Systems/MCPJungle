@@ -327,6 +327,108 @@ func TestCloseSessionForServerMatchesCachedGeneration(t *testing.T) {
 	}
 }
 
+func TestCloseSessionForServerLeavesReplacementStartRunning(t *testing.T) {
+	const name, oldID = "replaced", 41
+	createdAt := time.Unix(2000, 0)
+	for _, replacementID := range []uint{42, oldID} {
+		t.Run(fmt.Sprintf("replacement ID %d", replacementID), func(t *testing.T) {
+			sm := NewSessionManager(&SessionManagerConfig{})
+			defer sm.Shutdown()
+			m := &MCPService{sessionManager: sm}
+			fixture := &registrationFixtureTransport{}
+			sm.sessions[name] = &ManagedSession{
+				ServerName: name, ServerID: oldID, ServerCreatedAt: createdAt, Client: client.NewClient(fixture),
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			old := &model.McpServer{Name: name, Model: gorm.Model{ID: oldID, CreatedAt: createdAt}}
+			oldCtx, finishOld, err := m.beginSessionStart(ctx, old)
+			require.NoError(t, err)
+			releaseOld := sync.OnceFunc(func() { finishOld(nil) })
+			defer releaseOld()
+			replacement := &model.McpServer{
+				Name: name, SessionMode: types.SessionModeStateless,
+				Model: gorm.Model{ID: replacementID, CreatedAt: createdAt.Add(time.Second)},
+			}
+			callCtx, finishCall, err := m.beginSessionStart(ctx, replacement)
+			require.NoError(t, err)
+			defer finishCall(nil)
+
+			closed := make(chan error, 1)
+			go func() { closed <- sm.CloseSessionForServer(name, oldID, createdAt) }()
+			select {
+			case <-oldCtx.Done():
+				require.ErrorIs(t, oldCtx.Err(), context.Canceled)
+			case <-ctx.Done():
+				t.Fatal("retirement did not cancel the old reservation")
+			}
+			require.True(t, sm.HasSession(name), "retirement must wait for the old reservation")
+			releaseOld()
+			select {
+			case err = <-closed:
+				require.NoError(t, err)
+			case <-callCtx.Done():
+				t.Fatalf("retirement canceled or waited for the replacement reservation: %v", callCtx.Err())
+			}
+			require.NoError(t, callCtx.Err())
+			require.False(t, sm.HasSession(name))
+			require.Equal(t, 1, fixture.closeCalls)
+		})
+	}
+}
+
+func TestNameWideCloseDrainsReplacementStartDuringGenerationClose(t *testing.T) {
+	const name = "replaced"
+	createdAt := time.Unix(2000, 0)
+	sm := NewSessionManager(&SessionManagerConfig{})
+	defer sm.Shutdown()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	closing, release := make(chan struct{}), make(chan struct{})
+	releaseClose := sync.OnceFunc(func() { close(release) })
+	defer releaseClose()
+	fixture := &registrationSessionCleanupTransport{afterClose: func() {
+		close(closing)
+		<-release
+	}}
+	sm.sessions[name] = &ManagedSession{
+		ServerName: name, ServerID: 41, ServerCreatedAt: createdAt, Client: client.NewClient(fixture),
+	}
+	replacement := &model.McpServer{Name: name, Model: gorm.Model{ID: 42, CreatedAt: createdAt.Add(time.Second)}}
+	callCtx, finishCall, err := sm.beginStart(ctx, replacement)
+	require.NoError(t, err)
+	cleanupErr := errors.New("replacement cleanup failed")
+	releaseCall := sync.OnceFunc(func() { finishCall(&ConnectionCleanupError{Err: cleanupErr}) })
+	defer releaseCall()
+
+	closed := make(chan error, 1)
+	go func() { closed <- sm.CloseSessionForServer(name, 41, createdAt) }()
+	select {
+	case <-closing:
+		require.NoError(t, callCtx.Err())
+	case <-callCtx.Done():
+		t.Fatalf("generation retirement did not start closing the old client: %v", callCtx.Err())
+	}
+	allClosed := make(chan error, 1)
+	go func() { allClosed <- sm.CloseAllSessions() }()
+	select {
+	case <-callCtx.Done():
+		require.ErrorIs(t, callCtx.Err(), context.Canceled)
+	case <-ctx.Done():
+		t.Fatal("name-wide retirement did not cancel the replacement reservation")
+	}
+	releaseClose()
+	releaseCall()
+	select {
+	case err = <-allClosed:
+		require.ErrorIs(t, err, cleanupErr)
+	case <-ctx.Done():
+		t.Fatal("name-wide retirement did not finish")
+	}
+	require.ErrorIs(t, <-closed, cleanupErr)
+	require.Equal(t, 1, fixture.closeCalls)
+}
+
 func TestSessionInvalidationDistinguishesCallerCancellationAndMatchesClient(t *testing.T) {
 	sm := NewSessionManager(&SessionManagerConfig{})
 	defer sm.Shutdown()

@@ -740,7 +740,16 @@ func (m *MCPService) closeRegistrationSession(ctx context.Context, name string) 
 			pendingErr = errors.Join(pendingErr, fmt.Errorf("persist pending registration close: %w", err))
 		}
 	}
-	w := &registrationWorker{cancel: func() {}, done: make(chan struct{})}
+	retryCh := make(chan struct{}, 1)
+	w := &registrationWorker{
+		cancel: func() {
+			select {
+			case retryCh <- struct{}{}:
+			default:
+			}
+		},
+		done: make(chan struct{}),
+	}
 	r.workers[name] = w
 	go func() {
 		err := pending.transition.waitForClose(context.Background())
@@ -759,13 +768,32 @@ func (m *MCPService) closeRegistrationSession(ctx context.Context, name string) 
 			return
 		}
 		if r.storage {
-			recordCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			w.cleanupErr = m.db.WithContext(recordCtx).Model(&model.RegistrationLifecycle{}).
-				Where("name = ? AND fenced = ? AND cleanup_pending = ? AND state <> ?", name, true, true, "cleanup_failed").
-				Update("cleanup_pending", false).Error
-			if w.cleanupErr != nil {
-				return
+			for delay := 50 * time.Millisecond; ; delay = min(2*delay, 500*time.Millisecond) {
+				recordCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				dbErr := m.db.WithContext(recordCtx).Model(&model.RegistrationLifecycle{}).
+					Where("name = ? AND fenced = ? AND cleanup_pending = ? AND state <> ?", name, true, true, "cleanup_failed").
+					Update("cleanup_pending", false).Error
+				cancel()
+				if dbErr == nil {
+					break
+				}
+				if r.stopping {
+					w.cleanupErr = dbErr
+					return
+				}
+
+				// Let retries and shutdown acquire the gate and wake this worker.
+				r.unlock()
+				timer := time.NewTimer(delay)
+				select {
+				case <-retryCh:
+				case <-timer.C:
+				}
+				timer.Stop()
+				<-r.gate
+				if r.workers[name] != w {
+					return
+				}
 			}
 		}
 		delete(r.workers, name)

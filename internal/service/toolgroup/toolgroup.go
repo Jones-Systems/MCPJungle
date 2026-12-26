@@ -259,10 +259,15 @@ func (s *ToolGroupService) ResolveEffectiveTools(name string) ([]string, error) 
 	if err != nil {
 		return nil, err
 	}
+	return s.ResolveStoredGroupEffectiveTools(group)
+}
 
+// ResolveStoredGroupEffectiveTools resolves an already-loaded group and skips
+// selectors for servers that are no longer registered.
+func (s *ToolGroupService) ResolveStoredGroupEffectiveTools(group *model.ToolGroup) ([]string, error) {
 	tools, err := group.ResolveEffectiveTools(existingGroupToolResolver{ToolResolver: s.mcpService})
 	if err != nil {
-		return nil, fmt.Errorf("failed to resolve effective tools for group %s: %w", name, err)
+		return nil, fmt.Errorf("failed to resolve effective tools for group %s: %w", group.Name, err)
 	}
 
 	sort.Strings(tools)
