@@ -59,7 +59,7 @@ func TestUpstreamOAuthEndpointPolicy(t *testing.T) {
 	input := &types.RegisterServerInput{Name: "sample", Transport: "streamable_http", URL: upstream.URL + "/mcp", OAuthRedirectURI: "http://localhost/callback", OAuthClientID: "fixture"}
 	srv, err := createServerFromRegisterInput(input)
 	require.NoError(t, err)
-	err = service.bootstrapUpstreamOAuth(t.Context(), input, srv, false, "test")
+	err = service.RegisterMcpServerWithOAuthSupport(t.Context(), input, srv, false, "test")
 	require.ErrorIs(t, err, apierrors.ErrInvalidInput)
 }
 
