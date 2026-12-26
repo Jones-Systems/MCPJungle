@@ -2,6 +2,8 @@
 package api
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -62,9 +64,6 @@ type Server struct {
 	desiredServerMode model.ServerMode
 	initToken         string
 
-	mcpProxyServer    *server.MCPServer
-	sseMcpProxyServer *server.MCPServer
-
 	mcpService       *mcp.MCPService
 	mcpClientService *mcpclient.McpClientService
 
@@ -76,10 +75,10 @@ type Server struct {
 	otelProviders *telemetry.Providers
 	metrics       telemetry.CustomMetrics
 
-	// groupMcpServers keeps track of mcp-go's server.SSEServer instances created for each tool group.
-	// These instances serve the requests made to tool groups' SSE tools.
-	// We need to maintain one instance for each group for sse to work correctly.
-	groupSseServers sync.Map
+	proxyTransports   *mcpHTTPTransports
+	transportsMu      sync.Mutex
+	groupTransports   map[*server.MCPServer]*mcpHTTPTransports
+	transportsStopped bool
 
 	// dashboardOAuthMu guards dashboardOAuthResults, which is a short-lived
 	// in-memory cache used by the browser-based dashboard OAuth flow.
@@ -112,8 +111,6 @@ func NewServer(opts *ServerOptions) (*Server, error) {
 		requestPolicy:         policy,
 		desiredServerMode:     opts.DesiredServerMode,
 		initToken:             os.Getenv("MCPJUNGLE_INIT_TOKEN"),
-		mcpProxyServer:        opts.MCPProxyServer,
-		sseMcpProxyServer:     opts.SseMcpProxyServer,
 		mcpService:            opts.MCPService,
 		mcpClientService:      opts.MCPClientService,
 		configService:         opts.ConfigService,
@@ -122,17 +119,40 @@ func NewServer(opts *ServerOptions) (*Server, error) {
 		dashboardService:      opts.DashboardService,
 		otelProviders:         opts.OtelProviders,
 		metrics:               opts.Metrics,
+		proxyTransports:       newMCPHTTPTransports(opts.MCPProxyServer, opts.SseMcpProxyServer, "", inboundSessionIdleTTL),
+		groupTransports:       make(map[*server.MCPServer]*mcpHTTPTransports),
 		dashboardOAuthResults: make(map[string]dashboardOAuthSessionResult),
 	}
 
 	// Set up the router after the server is fully initialized
 	r, err := s.setupRouter()
 	if err != nil {
-		return nil, err
+		return nil, errors.Join(err, s.Shutdown(context.Background()))
 	}
 	s.router = r
+	if s.toolGroupService != nil {
+		s.toolGroupService.SetToolGroupDeletionCallback(s.retireGroupTransports)
+	}
 
 	return s, nil
+}
+
+// Shutdown retires the proxy transports and stops their session sweepers.
+func (s *Server) Shutdown(ctx context.Context) error {
+	s.transportsMu.Lock()
+	s.transportsStopped = true
+	groups := s.groupTransports
+	s.groupTransports = nil
+	s.transportsMu.Unlock()
+
+	var err error
+	if s.proxyTransports != nil {
+		err = s.proxyTransports.shutdown(ctx)
+	}
+	for _, group := range groups {
+		err = errors.Join(err, group.shutdown(ctx))
+	}
+	return err
 }
 
 // IsInitialized returns true if the server is initialized
@@ -223,47 +243,45 @@ func (s *Server) setupRouter() (*gin.Engine, error) {
 	}
 
 	// Set up the MCP proxy server on /mcp
-	streamableHTTPServer := server.NewStreamableHTTPServer(s.mcpProxyServer)
 	r.Any(
 		"/mcp",
 		s.requireInitialized(),
 		s.checkAuthForMcpProxyAccess(),
-		gin.WrapH(streamableHTTPServer),
+		gin.WrapF(s.proxyTransports.serveStreamable),
 	)
 
 	r.Any(
 		V0PathPrefix+"/groups/:name/mcp",
 		s.requireInitialized(),
 		s.checkAuthForMcpProxyAccess(),
-		s.toolGroupMCPServerCallHandler(),
+		s.toolGroupTransportHandler((*mcpHTTPTransports).serveStreamable),
 	)
 
 	// Set up the SSE transport-based MCP proxy server for the global /sse endpoint
-	sseServer := server.NewSSEServer(s.sseMcpProxyServer)
 	r.Any(
 		"/sse",
 		s.requireInitialized(),
 		s.checkAuthForMcpProxyAccess(),
-		gin.WrapH(sseServer.SSEHandler()),
+		gin.WrapF(s.proxyTransports.serveSSE),
 	)
 	r.Any(
 		"/message",
 		s.requireInitialized(),
 		s.checkAuthForMcpProxyAccess(),
-		gin.WrapH(sseServer.MessageHandler()),
+		gin.WrapF(s.proxyTransports.serveSSEMessage),
 	)
 
 	r.Any(
 		V0PathPrefix+"/groups/:name/sse",
 		s.requireInitialized(),
 		s.checkAuthForMcpProxyAccess(),
-		s.toolGroupSseMCPServerCallHandler(),
+		s.toolGroupTransportHandler((*mcpHTTPTransports).serveSSE),
 	)
 	r.Any(
 		V0PathPrefix+"/groups/:name/message",
 		s.requireInitialized(),
 		s.checkAuthForMcpProxyAccess(),
-		s.toolGroupSseMCPServerCallMessageHandler(),
+		s.toolGroupTransportHandler((*mcpHTTPTransports).serveSSEMessage),
 	)
 
 	// Setup /v0 API endpoints

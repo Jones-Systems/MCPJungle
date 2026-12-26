@@ -135,7 +135,7 @@ func (s *Server) dashboardDeleteToolGroupHandler() gin.HandlerFunc {
 }
 
 func (s *Server) buildDashboardToolGroup(c *gin.Context, group model.ToolGroup) (dashboardToolGroup, error) {
-	toolNames, err := group.ResolveEffectiveTools(s.mcpService)
+	toolNames, err := s.toolGroupService.ResolveStoredGroupEffectiveTools(&group)
 	if err != nil {
 		return dashboardToolGroup{}, err
 	}

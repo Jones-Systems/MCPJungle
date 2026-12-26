@@ -12,6 +12,30 @@ import (
 	"github.com/mcpjungle/mcpjungle/pkg/types"
 )
 
+type sseTransportLifetimeKey struct{}
+
+// WithSSETransportLifetime carries the owning SSE transport through the SDK's
+// detached message context. Proxy handlers restore its cancellation when run.
+func WithSSETransportLifetime(ctx, lifetime context.Context) context.Context {
+	return context.WithValue(ctx, sseTransportLifetimeKey{}, lifetime)
+}
+
+func bindSSETransportLifetime(ctx context.Context) (context.Context, context.CancelFunc) {
+	lifetime, _ := ctx.Value(sseTransportLifetimeKey{}).(context.Context)
+	if lifetime == nil {
+		return ctx, func() {}
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(lifetime, cancel)
+	if lifetime.Err() != nil {
+		cancel()
+	}
+	return ctx, func() {
+		stop()
+		cancel()
+	}
+}
+
 func authorizeProxyServerAccess(ctx context.Context, serverName string) error {
 	mode, _ := ctx.Value("mode").(model.ServerMode)
 	if mode == model.ModeDev {
@@ -27,6 +51,8 @@ func authorizeProxyServerAccess(ctx context.Context, serverName string) error {
 // by forwarding the request to the appropriate upstream MCP server and
 // relaying the response back.
 func (m *MCPService) MCPProxyToolCallHandler(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	ctx, cancel := bindSSETransportLifetime(ctx)
+	defer cancel()
 	started := time.Now()
 	outcome := telemetry.ToolCallOutcomeSuccess
 
@@ -87,6 +113,8 @@ func (m *MCPService) MCPProxyToolCallHandler(ctx context.Context, request mcp.Ca
 // by forwarding the request to the appropriate upstream MCP server and
 // relaying the response back.
 func (m *MCPService) mcpProxyResourceHandler(ctx context.Context, request mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
+	ctx, cancel := bindSSETransportLifetime(ctx)
+	defer cancel()
 	// get the upstream mcp server and original resource uri for the requested resource uri
 	resource, err := m.GetResource(request.Params.URI)
 	if err != nil {
@@ -124,6 +152,8 @@ func (m *MCPService) mcpProxyResourceHandler(ctx context.Context, request mcp.Re
 // by forwarding the request to the appropriate upstream MCP server and
 // relaying the response back.
 func (m *MCPService) mcpProxyPromptHandler(ctx context.Context, request mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+	ctx, cancel := bindSSETransportLifetime(ctx)
+	defer cancel()
 	started := time.Now()
 	outcome := telemetry.PromptCallOutcomeSuccess
 

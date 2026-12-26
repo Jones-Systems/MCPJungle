@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"os/exec"
 	"testing"
+	"time"
 
 	"github.com/mark3labs/mcp-go/client"
 	"github.com/mark3labs/mcp-go/client/transport"
@@ -141,6 +142,11 @@ func setupE2EServer(t *testing.T, mode model.ServerMode) *e2eEnv {
 		McpServerInitReqTimeout: 30,
 	})
 	require.NoError(t, err)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		require.NoError(t, mcpService.ShutdownWithError(ctx))
+	})
 
 	cfgSvc := configSvc.NewServerConfigService(db)
 	usrSvc := userSvc.NewUserService(db)
@@ -159,6 +165,11 @@ func setupE2EServer(t *testing.T, mode model.ServerMode) *e2eEnv {
 		Metrics:           telemetry.NewNoopCustomMetrics(),
 	})
 	require.NoError(t, err)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		require.NoError(t, apiServer.Shutdown(ctx))
+	})
 
 	env := &e2eEnv{}
 
@@ -185,9 +196,7 @@ func setupE2EServer(t *testing.T, mode model.ServerMode) *e2eEnv {
 	go func() {
 		_ = httpServer.Serve(listener)
 	}()
-	t.Cleanup(func() {
-		_ = httpServer.Close()
-	})
+	t.Cleanup(func() { require.NoError(t, httpServer.Close()) })
 	env.baseURL = "http://" + listener.Addr().String()
 	env.db = db
 

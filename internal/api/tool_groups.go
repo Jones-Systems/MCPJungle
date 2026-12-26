@@ -1,7 +1,9 @@
 package api
 
 import (
+	"context"
 	"fmt"
+	"log"
 	"net/http"
 	"net/url"
 
@@ -285,89 +287,48 @@ func (s *Server) updateToolGroupHandler() gin.HandlerFunc {
 	}
 }
 
-// toolGroupMCPServerCallHandler handles incoming MCP requests from for a specific tool group.
-func (s *Server) toolGroupMCPServerCallHandler() gin.HandlerFunc {
+func (s *Server) toolGroupTransportHandler(serve func(*mcpHTTPTransports, http.ResponseWriter, *http.Request)) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		// get the Proxy MCP server for the specified tool group
-		groupName := c.Param("name")
-		groupMcpServer, exists := s.toolGroupService.GetToolGroupMCPServer(groupName)
-		if !exists {
-			c.JSON(http.StatusNotFound, gin.H{"error": fmt.Sprintf("tool group not found: %s", groupName)})
+		name := c.Param("name")
+		transports := s.getGroupTransports(name)
+		if transports == nil {
+			c.JSON(http.StatusNotFound, gin.H{"error": fmt.Sprintf("tool group not found: %s", name)})
 			return
 		}
-
-		// serve the MCP request using the MCP server
-		// TODO: Make this API more efficient
-		// This api sits in the hot path because we expect high traffic on MCP tool calling.
-		// It is inefficient to create a new StreamableHTTPServer for each request.
-		// Maybe pre-create a StreamableHTTPServer for each tool group and store it in the ToolGroupMCPServer struct?
-		streamableServer := server.NewStreamableHTTPServer(groupMcpServer)
-		streamableServer.ServeHTTP(c.Writer, c.Request)
+		serve(transports, c.Writer, c.Request)
 	}
 }
 
-// getGroupSseServer returns a server.SSEServer for a specific group, creating one if it doesn't already exist.
-// It ensures that each tool group has its own SSE server with the correct dynamic base path.
-func (s *Server) getGroupSseServer(groupName string) (*server.SSEServer, error) {
-	// Try to get existing server first
-	if serverVal, ok := s.groupSseServers.Load(groupName); ok {
-		return serverVal.(*server.SSEServer), nil
+func (s *Server) getGroupTransports(name string) *mcpHTTPTransports {
+	s.transportsMu.Lock()
+	defer s.transportsMu.Unlock()
+	if s.transportsStopped || s.toolGroupService == nil {
+		return nil
 	}
-
-	// Get the sse MCP proxy server for the group
-	groupSseMcpServer, exists := s.toolGroupService.GetToolGroupSseMCPServer(groupName)
+	streamable, sse, exists := s.toolGroupService.GetToolGroupMCPServers(name)
 	if !exists {
-		return nil, fmt.Errorf("tool group not found: %s", groupName)
+		return nil
 	}
-
-	// Create new server with the correct dynamic base path
-	sseServer := server.NewSSEServer(
-		groupSseMcpServer,
-		server.WithDynamicBasePath(func(r *http.Request, sessionID string) string {
-			// Return the group-specific base path
-			return fmt.Sprintf("%s/groups/%s", V0PathPrefix, groupName)
-		}),
-	)
-
-	// Store for future use
-	s.groupSseServers.Store(groupName, sseServer)
-
-	return sseServer, nil
+	// The proxy pointer identifies a single incarnation of the group, even if
+	// a group with the same name is recreated before its deletion hook runs.
+	transports := s.groupTransports[streamable]
+	if transports == nil {
+		basePath := fmt.Sprintf("%s/groups/%s", V0PathPrefix, name)
+		transports = newMCPHTTPTransports(streamable, sse, basePath, inboundSessionIdleTTL)
+		s.groupTransports[streamable] = transports
+	}
+	return transports
 }
 
-// toolGroupSseMCPServerCallHandler handles SSE connection requests (/sse) for a specific tool group.
-func (s *Server) toolGroupSseMCPServerCallHandler() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		groupName := c.Param("name")
-
-		groupSseMcpServer, err := s.getGroupSseServer(groupName)
-		if err != nil {
-			c.JSON(
-				http.StatusNotFound,
-				gin.H{"error": fmt.Sprintf("failed to get sse server for group %s: %v", groupName, err)},
-			)
-			return
+func (s *Server) retireGroupTransports(proxy *server.MCPServer) {
+	s.transportsMu.Lock()
+	transports := s.groupTransports[proxy]
+	delete(s.groupTransports, proxy)
+	s.transportsMu.Unlock()
+	if transports != nil {
+		if err := transports.shutdown(context.Background()); err != nil {
+			log.Printf("[server] Failed to shut down deleted tool group's MCP transports: %v", err)
 		}
-
-		groupSseMcpServer.SSEHandler().ServeHTTP(c.Writer, c.Request)
-	}
-}
-
-// toolGroupSseMCPServerCallHandler handles SSE connection requests (/message) for a specific tool group.
-func (s *Server) toolGroupSseMCPServerCallMessageHandler() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		groupName := c.Param("name")
-
-		groupSseMcpServer, err := s.getGroupSseServer(groupName)
-		if err != nil {
-			c.JSON(
-				http.StatusNotFound,
-				gin.H{"error": fmt.Sprintf("failed to get sse server for group: %s", groupName)},
-			)
-			return
-		}
-
-		groupSseMcpServer.MessageHandler().ServeHTTP(c.Writer, c.Request)
 	}
 }
 

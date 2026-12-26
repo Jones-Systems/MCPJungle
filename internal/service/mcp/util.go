@@ -509,9 +509,10 @@ func defaultSSEInitializeRequest() mcp.InitializeRequest {
 // MCP server. When useStoredUpstreamAuth is true, it attempts to attach any
 // stored upstream OAuth credentials loaded from the DB.
 func createSSEMcpServerConn(
-	ctx context.Context,
+	ctx, lifetime context.Context,
 	db *gorm.DB,
 	s *model.McpServer,
+	initReqTimeoutSec int,
 	useStoredUpstreamAuth bool,
 ) (resultClient *client.Client, resultErr error) {
 	conf, err := s.GetSSEConfig()
@@ -568,6 +569,17 @@ func createSSEMcpServerConn(
 		}
 	}
 
+	initCtx, cancelInit := context.WithTimeout(ctx, time.Duration(initReqTimeoutSec)*time.Second)
+	defer cancelInit()
+	streamCtx, cancelStream := context.WithCancel(lifetime)
+	stopInitCancellation := context.AfterFunc(initCtx, cancelStream)
+	defer stopInitCancellation()
+
+	// Start uses this context both to await the endpoint and to own the
+	// long-lived GET. Cancel it on startup failure, then detach the startup
+	// deadline after Initialize succeeds.
+	sse := &drainingSSETransport{SSE: c.GetTransport().(*transport.SSE), streamCtx: streamCtx, cancel: cancelStream}
+	c = client.NewClient(sse)
 	defer func() {
 		if resultErr != nil {
 			if err := c.Close(); err != nil {
@@ -576,15 +588,34 @@ func createSSEMcpServerConn(
 		}
 	}()
 
-	if err = c.Start(ctx); err != nil {
-		return nil, fmt.Errorf("failed to start SSE transport for MCP server: %w", err)
+	if err = c.Start(streamCtx); err != nil {
+		return nil, fmt.Errorf("failed to start SSE transport for MCP server: %w", sseInitializationError(initCtx, err))
 	}
 
 	initReq := defaultSSEInitializeRequest()
-	_, err = c.Initialize(ctx, initReq)
+	_, err = c.Initialize(initCtx, initReq)
 	if err != nil {
-		return nil, fmt.Errorf("client failed to initialize connection with SSE MCP server: %w", err)
+		return nil, fmt.Errorf("client failed to initialize connection with SSE MCP server: %w", sseInitializationError(initCtx, err))
+	}
+	stopInitCancellation()
+	if err := initCtx.Err(); err != nil {
+		return nil, err
+	}
+	if err := streamCtx.Err(); err != nil {
+		return nil, err
 	}
 
 	return c, nil
+}
+
+func sseInitializationError(ctx context.Context, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	// The SDK sets its own endpoint and response timers, which can report
+	// first when shortened to the same deadline as ctx.
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	return err
 }

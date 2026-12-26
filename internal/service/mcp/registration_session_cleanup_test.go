@@ -67,7 +67,18 @@ func TestRegistrationSessionCleanupCancellationAfterCloseCanRetire(t *testing.T)
 			m, input, f := registrationSessionCleanupFixture(t)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			f.afterClose = cancel
+			const callback = "fixture:cancel_after_session_close"
+			if err := m.db.Callback().Query().Before("gorm:query").Register(callback, func(tx *gorm.DB) {
+				// Cancel at the first server lookup after the session manager records closure.
+				if tx.Statement.Schema != nil && tx.Statement.Schema.Name == "McpServer" &&
+					ctx.Err() == nil && !m.sessionManager.HasSession(input.Name) {
+					cancel()
+					tx.AddError(ctx.Err())
+				}
+			}); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = m.db.Callback().Query().Remove(callback) })
 			if err := registrationSessionCleanupCall(m, ctx, input, operation); !errors.Is(err, context.Canceled) {
 				t.Fatalf("canceled request error = %v", err)
 			}
