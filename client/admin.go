@@ -16,7 +16,15 @@ type InitServerResponse struct {
 
 // InitServer sends a request to initialize the server in enterprise mode
 func (c *Client) InitServer() (*InitServerResponse, error) {
-	u, _ := url.JoinPath(c.baseURL, "/init")
+	return c.InitServerWithToken("")
+}
+
+// InitServerWithToken sends an optional bootstrap token only to the initialization endpoint.
+func (c *Client) InitServerWithToken(token string) (*InitServerResponse, error) {
+	u, err := url.JoinPath(c.baseURL, "/init")
+	if err != nil {
+		return nil, err
+	}
 
 	// TODO: Replace ModeProd with ModeEnterprise in future.
 	// For backward compatibility, the client sends ModeProd to indicate enterprise mode.
@@ -34,7 +42,17 @@ func (c *Client) InitServer() (*InitServerResponse, error) {
 		return nil, err
 	}
 
-	resp, err := c.httpClient.Post(u, "application/json", bytes.NewBuffer(body))
+	req, err := http.NewRequest(http.MethodPost, u, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	httpClient := *c.httpClient
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+		httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to send request to %s: %w", u, err)
 	}

@@ -37,17 +37,14 @@ func bindSSETransportLifetime(ctx context.Context) (context.Context, context.Can
 }
 
 func authorizeProxyServerAccess(ctx context.Context, serverName string) error {
-	serverMode := ctx.Value("mode").(model.ServerMode)
-	if !model.IsEnterpriseMode(serverMode) {
+	mode, _ := ctx.Value("mode").(model.ServerMode)
+	if mode == model.ModeDev {
 		return nil
 	}
-
-	c := ctx.Value("client").(*model.McpClient)
-	if !c.CheckHasServerAccess(serverName) {
-		return fmt.Errorf("client %s is not authorized to access MCP server %s", c.Name, serverName)
+	if !model.IsEnterpriseMode(mode) {
+		return apierrors.ErrForbidden
 	}
-
-	return nil
+	return authorizeClient(ctx, serverName)
 }
 
 // MCPProxyToolCallHandler handles tool calls for the MCP proxy server
@@ -86,6 +83,9 @@ func (m *MCPService) MCPProxyToolCallHandler(ctx context.Context, request mcp.Ca
 		)
 	}
 
+	if !server.Enabled {
+		return nil, apierrors.ErrForbidden
+	}
 	session, err := m.getSession(ctx, server)
 	if err != nil {
 		outcome = telemetry.ToolCallOutcomeError
@@ -125,6 +125,9 @@ func (m *MCPService) mcpProxyResourceHandler(ctx context.Context, request mcp.Re
 		return nil, err
 	}
 
+	if !resource.Server.Enabled {
+		return nil, apierrors.ErrForbidden
+	}
 	session, err := m.getSession(ctx, &resource.Server)
 	if err != nil {
 		return nil, err
@@ -181,6 +184,9 @@ func (m *MCPService) mcpProxyPromptHandler(ctx context.Context, request mcp.GetP
 		)
 	}
 
+	if !server.Enabled {
+		return nil, apierrors.ErrForbidden
+	}
 	session, err := m.getSession(ctx, server)
 	if err != nil {
 		outcome = telemetry.PromptCallOutcomeError

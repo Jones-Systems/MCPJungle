@@ -309,6 +309,7 @@ func TestMCPAPIHandlersHonorHTTPRequestCancellation(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			cancel()
 			request := httptest.NewRequest(http.MethodPost, V0ApiPathPrefix+tc.path, strings.NewReader(tc.body))
+			request.Header.Set("Content-Type", "application/json")
 			response := httptest.NewRecorder()
 			gateway.Router().ServeHTTP(response, request.WithContext(ctx))
 			require.Equal(t, http.StatusInternalServerError, response.Code, response.Body.String())

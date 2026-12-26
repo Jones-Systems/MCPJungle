@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -141,7 +142,8 @@ func storedUpstreamOAuthConfig(ctx context.Context, db *gorm.DB, server *model.M
 		return nil, fmt.Errorf("failed to decode stored OAuth scopes for server %s: %w", server.Name, err)
 	}
 	return &mcpgoclient.OAuthConfig{
-		ClientID: record.ClientID, ClientSecret: record.ClientSecret, RedirectURI: record.RedirectURI,
+		HTTPClient: upstreamOAuthHTTP,
+		ClientID:   record.ClientID, ClientSecret: record.ClientSecret, RedirectURI: record.RedirectURI,
 		Scopes: scopes, PKCEEnabled: true,
 		TokenStore: &upstreamOAuthTokenStore{
 			db: db, serverName: record.ServerName, transport: record.Transport, tokenID: record.ID, createdAt: record.CreatedAt,
@@ -221,6 +223,7 @@ func createServerFromRegisterInput(input *types.RegisterServerInput) (*model.Mcp
 // upstream authorization bootstrap and later token-backed runtime calls.
 func prepareOAuthConfig(input *types.RegisterServerInput, tokenStore mcpgotransport.TokenStore) mcpgoclient.OAuthConfig {
 	return mcpgoclient.OAuthConfig{
+		HTTPClient:   upstreamOAuthHTTP,
 		ClientID:     input.OAuthClientID,
 		ClientSecret: input.OAuthClientSecret,
 		RedirectURI:  input.OAuthRedirectURI,
@@ -238,6 +241,11 @@ func (m *MCPService) bootstrapUpstreamOAuth(ctx context.Context, input *types.Re
 			"upstream server requires OAuth authorization, but oauth_redirect_uri was not provided: %w",
 			errors.Join(apierrors.ErrInvalidInput, apierrors.ErrUpstreamOAuthRequired),
 		)
+	}
+
+	// Local browser callbacks are independent of the upstream network policy.
+	if err := validateEndpoint(input.OAuthRedirectURI, false); err != nil {
+		return err
 	}
 
 	// Resume must rebuild the same registration even when the caller supplied
@@ -295,6 +303,10 @@ func (m *MCPService) bootstrapUpstreamOAuth(ctx context.Context, input *types.Re
 		return fmt.Errorf("failed to build OAuth authorization URL: %w", err)
 	}
 
+	if err := validateURL(authURL); err != nil {
+		return err
+	}
+
 	inputJSON, err := json.Marshal(&oauthInput)
 	if err != nil {
 		return fmt.Errorf("failed to serialize server registration input: %w", err)
@@ -340,7 +352,7 @@ func (m *MCPService) connectUpstreamOAuth(ctx context.Context, server *model.Mcp
 		if configErr != nil {
 			return nil, configErr
 		}
-		c, err = mcpgoclient.NewOAuthStreamableHttpClient(conf.URL, config, prepareSHTTPClientOptions(server.Name, conf)...)
+		c, err = mcpgoclient.NewOAuthStreamableHttpClient(conf.URL, config, upstreamHTTPOptions(server.Name, conf)...)
 		if err == nil {
 			_, err = initializeHTTPClient(ctx, c, conf.URL, m.mcpServerInitReqTimeoutSec)
 		}
@@ -349,7 +361,7 @@ func (m *MCPService) connectUpstreamOAuth(ctx context.Context, server *model.Mcp
 		if configErr != nil {
 			return nil, configErr
 		}
-		c, err = mcpgoclient.NewOAuthSSEClient(conf.URL, config)
+		c, err = mcpgoclient.NewOAuthSSEClient(conf.URL, config, mcpgotransport.WithHTTPClient(upstreamHTTP))
 		if err == nil {
 			err = c.Start(ctx)
 			if err == nil {
@@ -409,7 +421,7 @@ func registerOAuthClientWithoutEmptyScope(
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := upstreamOAuthHTTP.Do(req)
 	if err != nil {
 		return "", "", fmt.Errorf("failed to send registration request: %w", err)
 	}
@@ -488,7 +500,7 @@ func (m *MCPService) CompleteUpstreamOAuthSession(ctx context.Context, sessionID
 	if err != nil {
 		return nil, err
 	}
-	if state != session.State {
+	if subtle.ConstantTimeCompare([]byte(state), []byte(session.State)) != 1 {
 		return nil, fmt.Errorf("upstream OAuth session state mismatch: %w", apierrors.ErrInvalidInput)
 	}
 

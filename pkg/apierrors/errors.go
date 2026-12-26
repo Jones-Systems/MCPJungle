@@ -7,6 +7,9 @@ import "errors"
 // Handlers map this to HTTP 404 via errors.Is.
 var ErrNotFound = errors.New("not found")
 
+// ErrForbidden indicates that a caller may not perform an operation.
+var ErrForbidden = errors.New("forbidden")
+
 // ErrInvalidInput is returned by service methods when user input is invalid (e.g. invalid mcp tool name).
 var ErrInvalidInput = errors.New("invalid user input")
 

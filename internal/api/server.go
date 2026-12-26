@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"sync"
 	"time"
 
@@ -32,6 +33,9 @@ const (
 )
 
 type ServerOptions struct {
+	BindHost, BindPort string
+	DesiredServerMode  model.ServerMode
+
 	// MCPProxyServer is the MCP proxy server instance that contains tools for all MCP servers
 	// using the stdio or streamable http transport.
 	MCPProxyServer *server.MCPServer
@@ -55,7 +59,10 @@ type ServerOptions struct {
 
 // Server represents the MCPJungle registry server that handles MCP proxy and API requests
 type Server struct {
-	router *gin.Engine
+	router            *gin.Engine
+	requestPolicy     requestPolicy
+	desiredServerMode model.ServerMode
+	initToken         string
 
 	mcpService       *mcp.MCPService
 	mcpClientService *mcpclient.McpClientService
@@ -96,7 +103,14 @@ type dashboardOAuthSessionResult struct {
 
 // NewServer initializes a new Gin server for MCPJungle registry and MCP proxy
 func NewServer(opts *ServerOptions) (*Server, error) {
+	policy, err := newRequestPolicy(opts)
+	if err != nil {
+		return nil, err
+	}
 	s := &Server{
+		requestPolicy:         policy,
+		desiredServerMode:     opts.DesiredServerMode,
+		initToken:             os.Getenv("MCPJUNGLE_INIT_TOKEN"),
 		mcpService:            opts.MCPService,
 		mcpClientService:      opts.MCPClientService,
 		configService:         opts.ConfigService,
@@ -179,13 +193,17 @@ func (s *Server) InitDev() error {
 // Router returns the underlying HTTP handler for use with a custom HTTP server.
 // This is useful for graceful shutdown support.
 func (s *Server) Router() http.Handler {
-	return s.router
+	return s.requestPolicy.protect(s.router)
 }
 
 // setupRouter sets up the Gin router with the MCP proxy server and API endpoints.
 func (s *Server) setupRouter() (*gin.Engine, error) {
 	gin.SetMode(gin.ReleaseMode)
-	r := gin.Default()
+	// OAuth navigation URLs carry one-time codes and state.
+	r := gin.New()
+	r.Use(gin.LoggerWithConfig(gin.LoggerConfig{SkipPaths: []string{
+		dashboardOAuthReturn, "/api/dashboard/oauth/callback", V0ApiPathPrefix + "/dashboard/oauth/callback",
+	}}), gin.Recovery())
 
 	// if otel is enabled, setup prometheus metrics endpoint
 	if s.otelProviders != nil && s.otelProviders.IsEnabled() {
@@ -213,19 +231,27 @@ func (s *Server) setupRouter() (*gin.Engine, error) {
 		},
 	)
 
-	r.POST("/init", s.registerInitServerHandler())
+	r.POST("/init", requireJSON, s.registerInitServerHandler())
 
 	requireEnterpriseMode := s.requireServerMode(model.ModeEnterprise)
-	requireDashboardMode := s.requireDashboardMode()
 
 	if s.dashboardService != nil {
 		dashboardFileServer, err := dashboardui.FileServer()
 		if err != nil {
 			return nil, err
 		}
-		r.GET("/", s.requireInitialized(), requireDashboardMode, gin.WrapH(dashboardFileServer))
-		r.GET("/index.html", s.requireInitialized(), requireDashboardMode, gin.WrapH(dashboardFileServer))
-		r.GET("/assets/*filepath", s.requireInitialized(), requireDashboardMode, gin.WrapH(dashboardFileServer))
+		serveDashboard := func(c *gin.Context) {
+			c.Header("Cache-Control", "no-store")
+			c.Header("Referrer-Policy", "no-referrer")
+			c.Request.URL.Path = "/"
+			dashboardFileServer.ServeHTTP(c.Writer, c.Request)
+		}
+		r.GET("/", s.requireInitialized(), serveDashboard)
+		r.GET("/index.html", s.requireInitialized(), serveDashboard)
+		r.GET("/assets/*filepath", s.requireInitialized(), gin.WrapH(dashboardFileServer))
+		// A provider redirect cannot carry an admin header. Serve only the SPA
+		// here. The original, authenticated tab submits the authorization code.
+		r.GET(dashboardOAuthReturn, s.requireInitialized(), serveDashboard)
 	}
 
 	// Set up the MCP proxy server on /mcp
@@ -283,17 +309,17 @@ func (s *Server) setupRouter() (*gin.Engine, error) {
 		userAPI.GET("/servers", s.listServersHandler())
 
 		userAPI.GET("/tools", s.listToolsHandler())
-		userAPI.POST("/tools/invoke", s.invokeToolHandler())
+		userAPI.POST("/tools/invoke", requireJSON, s.invokeToolHandler())
 		userAPI.GET("/tool", s.getToolHandler())
 
 		userAPI.GET("/resources", s.listResourcesHandler())
-		userAPI.POST("/resources/get", s.getResourceHandler())
-		userAPI.POST("/resources/read", s.readResourceHandler())
+		userAPI.POST("/resources/get", requireJSON, s.getResourceHandler())
+		userAPI.POST("/resources/read", requireJSON, s.readResourceHandler())
 
 		// Prompt endpoints
 		userAPI.GET("/prompts", s.listPromptsHandler())
 		userAPI.GET("/prompt", s.getPromptHandler())
-		userAPI.POST("/prompts/render", s.getPromptWithArgsHandler())
+		userAPI.POST("/prompts/render", requireJSON, s.getPromptWithArgsHandler())
 
 		userAPI.GET("/users/whoami", requireEnterpriseMode, s.whoAmIHandler())
 	}
@@ -303,9 +329,9 @@ func (s *Server) setupRouter() (*gin.Engine, error) {
 	{
 		adminAPI.GET("/capabilities", s.registrationCapabilitiesHandler())
 		adminAPI.GET("/registration-status", s.registrationStatusHandler())
-		adminAPI.POST("/servers/:name/resolve", s.resolveRegistrationHandler())
-		adminAPI.POST("/servers", s.registerServerHandler())
-		adminAPI.POST("/upstream_oauth/sessions/:id/complete", s.completeUpstreamOAuthSessionHandler())
+		adminAPI.POST("/servers/:name/resolve", requireJSON, s.resolveRegistrationHandler())
+		adminAPI.POST("/servers", requireJSON, s.registerServerHandler())
+		adminAPI.POST("/upstream_oauth/sessions/:id/complete", requireJSON, s.completeUpstreamOAuthSessionHandler())
 		adminAPI.DELETE("/servers/:name", s.deregisterServerHandler())
 		adminAPI.POST("/servers/:name/enable", s.enableServerHandler())
 		adminAPI.POST("/servers/:name/disable", s.disableServerHandler())
@@ -329,11 +355,13 @@ func (s *Server) setupRouter() (*gin.Engine, error) {
 		adminAPI.POST(
 			"/clients",
 			requireEnterpriseMode,
+			requireJSON,
 			s.createMcpClientHandler(),
 		)
 		adminAPI.PUT(
 			"/clients/:name",
 			requireEnterpriseMode,
+			requireJSON,
 			s.updateMcpClientHandler(),
 		)
 		adminAPI.DELETE(
@@ -346,6 +374,7 @@ func (s *Server) setupRouter() (*gin.Engine, error) {
 		adminAPI.POST(
 			"/users",
 			requireEnterpriseMode,
+			requireJSON,
 			s.createUserHandler(),
 		)
 		adminAPI.GET(
@@ -361,43 +390,41 @@ func (s *Server) setupRouter() (*gin.Engine, error) {
 		adminAPI.PUT(
 			"/users/:username",
 			requireEnterpriseMode,
+			requireJSON,
 			s.updateUserHandler(),
 		)
 
 		// endpoints for managing tool groups
-		adminAPI.POST("/tool-groups", s.createToolGroupHandler())
+		adminAPI.POST("/tool-groups", requireJSON, s.createToolGroupHandler())
 		adminAPI.GET("/tool-groups/:name", s.getToolGroupHandler())
 		adminAPI.GET("/tool-groups/:name/effective-tools", s.getToolGroupEffectiveToolsHandler())
 		adminAPI.GET("/tool-groups", s.listToolGroupsHandler())
 		adminAPI.DELETE("/tool-groups/:name", s.deleteToolGroupHandler())
-		adminAPI.PUT("/tool-groups/:name", s.updateToolGroupHandler())
+		adminAPI.PUT("/tool-groups/:name", requireJSON, s.updateToolGroupHandler())
 	}
 
 	if s.dashboardService != nil {
-		dashboardAPI := r.Group(
-			"/api/dashboard",
-			s.requireInitialized(),
-			requireDashboardMode,
-		)
-		{
+		// Keep the original dashboard URLs and the versioned API on one policy.
+		for _, prefix := range []string{"/api/dashboard", V0ApiPathPrefix + "/dashboard"} {
+			dashboardAPI := r.Group(prefix, s.requireInitialized(), s.verifyUserToken(true), s.requireAdminUser())
 			dashboardAPI.GET("/overview", s.dashboardOverviewHandler())
 			dashboardAPI.GET("/servers", s.dashboardServersHandler())
-			dashboardAPI.POST("/servers", s.dashboardRegisterServerHandler())
+			dashboardAPI.POST("/servers", requireJSON, s.dashboardRegisterServerHandler())
 			dashboardAPI.GET("/oauth/callback", s.dashboardOAuthCallbackHandler())
 			dashboardAPI.GET("/oauth/session/:id", s.dashboardOAuthSessionHandler())
 			dashboardAPI.DELETE("/oauth/session/:id", s.dashboardCancelOAuthSessionHandler())
 			dashboardAPI.DELETE("/servers/:name", s.dashboardDeleteServerHandler())
-			dashboardAPI.PATCH("/servers/:name/enabled", s.dashboardSetServerEnabledHandler())
+			dashboardAPI.PATCH("/servers/:name/enabled", requireJSON, s.dashboardSetServerEnabledHandler())
 			dashboardAPI.GET("/tools", s.dashboardToolsHandler())
-			dashboardAPI.PATCH("/tools/enabled", s.dashboardSetToolEnabledHandler())
-			dashboardAPI.PATCH("/tools/:name/enabled", s.dashboardSetToolEnabledHandler())
+			dashboardAPI.PATCH("/tools/enabled", requireJSON, s.dashboardSetToolEnabledHandler())
+			dashboardAPI.PATCH("/tools/:name/enabled", requireJSON, s.dashboardSetToolEnabledHandler())
 			dashboardAPI.GET("/tool-groups", s.dashboardToolGroupsHandler())
-			dashboardAPI.POST("/tool-groups", s.dashboardCreateToolGroupHandler())
+			dashboardAPI.POST("/tool-groups", requireJSON, s.dashboardCreateToolGroupHandler())
 			dashboardAPI.GET("/tool-groups/:name", s.dashboardGetToolGroupHandler())
 			dashboardAPI.DELETE("/tool-groups/:name", s.dashboardDeleteToolGroupHandler())
 			dashboardAPI.GET("/prompts", s.dashboardPromptsHandler())
-			dashboardAPI.PATCH("/prompts/enabled", s.dashboardSetPromptEnabledHandler())
-			dashboardAPI.PATCH("/prompts/:name/enabled", s.dashboardSetPromptEnabledHandler())
+			dashboardAPI.PATCH("/prompts/enabled", requireJSON, s.dashboardSetPromptEnabledHandler())
+			dashboardAPI.PATCH("/prompts/:name/enabled", requireJSON, s.dashboardSetPromptEnabledHandler())
 			dashboardAPI.GET("/resources", s.dashboardResourcesHandler())
 			dashboardAPI.GET("/diagnostics", s.dashboardDiagnosticsHandler())
 		}

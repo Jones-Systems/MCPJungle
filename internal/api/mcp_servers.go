@@ -162,6 +162,10 @@ func (s *Server) listServersHandler() gin.HandlerFunc {
 			return
 		}
 
+		mode, _ := c.Get("mode")
+		caller, _ := c.Get("user")
+		user, _ := caller.(*model.User)
+		showEnv := mode == model.ModeDev || (user != nil && user.Role == types.UserRoleAdmin)
 		servers := make([]*types.McpServer, len(records))
 
 		for i, record := range records {
@@ -199,7 +203,9 @@ func (s *Server) listServersHandler() gin.HandlerFunc {
 				}
 				servers[i].Command = conf.Command
 				servers[i].Args = conf.Args
-				servers[i].Env = conf.Env
+				if showEnv {
+					servers[i].Env = conf.Env
+				}
 			default:
 				// transport is SSE
 				conf, err := record.GetSSEConfig()
