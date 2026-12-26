@@ -88,14 +88,16 @@ func requestScheme(r *http.Request) string {
 	return "http"
 }
 
-func (p requestPolicy) trustedAuthority(r *http.Request) bool {
+// Callback destinations must be known even on an all-interface listener.
+func (p requestPolicy) trustedAuthority(r *http.Request, callback bool) bool {
 	host := strings.ToLower(r.Host)
 	u, ok := parseAuthority(host)
 	if !ok {
 		return false
 	}
 	bindHost, port := p.bindHost, p.bindPort
-	if local, ok := r.Context().Value(http.LocalAddrContextKey).(*net.TCPAddr); ok {
+	local, _ := r.Context().Value(http.LocalAddrContextKey).(*net.TCPAddr)
+	if local != nil {
 		if port == "" || port == "0" {
 			port = strconv.Itoa(local.Port)
 		}
@@ -104,11 +106,13 @@ func (p requestPolicy) trustedAuthority(r *http.Request) bool {
 		}
 	}
 	loopback := strings.EqualFold(strings.TrimSuffix(bindHost, "."), "localhost") || net.ParseIP(strings.Trim(bindHost, "[]")).IsLoopback()
-	if !loopback || p.allowed[host] {
+	if (!loopback && !callback) || p.allowed[host] {
 		return true
 	}
 	name := u.Hostname()
-	if name != "localhost" && name != "127.0.0.1" && name != "::1" && !p.allowed[name] {
+	localName := name == "localhost" || name == "127.0.0.1" || name == "::1"
+	bound := strings.EqualFold(name, bindHost) || (local != nil && local.IP.Equal(net.ParseIP(name)))
+	if !localName && !p.allowed[name] && (loopback || !bound) {
 		return false
 	}
 	requestPort := u.Port()
@@ -127,7 +131,7 @@ func (p requestPolicy) protect(next http.Handler) http.Handler {
 		path := r.URL.Path
 		protected := strings.HasPrefix(path, "/api/") || strings.HasPrefix(path, "/v0/") ||
 			path == "/init" || path == "/mcp" || path == "/sse" || path == "/message"
-		if !p.trustedAuthority(r) || (protected && !p.sameOriginRequest(r)) {
+		if !p.trustedAuthority(r, false) || (protected && !p.sameOriginRequest(r)) {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}

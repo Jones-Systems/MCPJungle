@@ -238,7 +238,8 @@ func (m *MCPService) bootstrapUpstreamOAuth(ctx context.Context, input *types.Re
 		)
 	}
 
-	if err := validateURL(input.OAuthRedirectURI); err != nil {
+	// Local browser callbacks are independent of the upstream network policy.
+	if err := validateEndpoint(input.OAuthRedirectURI, false); err != nil {
 		return err
 	}
 

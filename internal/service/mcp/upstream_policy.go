@@ -31,14 +31,17 @@ func blockedAddress(ip netip.Addr, blockPrivate bool) bool {
 }
 
 func validateURL(raw string) error {
+	return validateEndpoint(raw, blockPrivateUpstreams())
+}
+
+func validateEndpoint(raw string, blockPrivate bool) error {
 	u, err := url.Parse(raw)
 	if err != nil || u.User != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") {
 		return fmt.Errorf("invalid url: expected an HTTP or HTTPS endpoint: %w", apierrors.ErrInvalidInput)
 	}
 	host := strings.TrimSuffix(u.Hostname(), ".")
-	private := blockPrivateUpstreams()
 	ip, err := netip.ParseAddr(host)
-	if (err == nil && blockedAddress(ip, private)) || (private && strings.EqualFold(host, "localhost")) {
+	if (err == nil && blockedAddress(ip, blockPrivate)) || (blockPrivate && strings.EqualFold(host, "localhost")) {
 		return fmt.Errorf("upstream address is not allowed: %w", apierrors.ErrInvalidInput)
 	}
 	return nil

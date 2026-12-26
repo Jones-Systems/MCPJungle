@@ -13,6 +13,7 @@ var initServerCmd = &cobra.Command{
 	Use:   "init-server",
 	Short: "Initialize the MCPJungle Server (for Enterprise Mode only)",
 	Long: "If the MCPJungle Server was started in Enterprise Mode, use this command to initialize the server.\n" +
+		"Initialization is required before you can use the server.\n" +
 		"If a bootstrap token is configured, set MCPJUNGLE_INIT_TOKEN for this command.\n",
 	RunE: runInitServer,
 	Annotations: map[string]string{

@@ -39,7 +39,10 @@ func (s *Server) dashboardRegisterServerHandler() gin.HandlerFunc {
 		}
 
 		// The dashboard owns its callback. Only the separate CLI flow accepts a client redirect.
-		input.OAuthRedirectURI = s.requestBaseURL(c) + "/api/dashboard/oauth/callback"
+		input.OAuthRedirectURI = ""
+		if s.requestPolicy.publicURL != "" || s.requestPolicy.trustedAuthority(c.Request, true) {
+			input.OAuthRedirectURI = s.requestBaseURL(c) + "/api/dashboard/oauth/callback"
+		}
 		server, err := createServerModelFromInput(&input)
 		if err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})

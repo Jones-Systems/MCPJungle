@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -41,6 +42,7 @@ func accessFixture(t *testing.T, mode model.ServerMode) *Server {
 	t.Cleanup(opts.MCPService.Shutdown)
 	s, err := NewServer(opts)
 	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, s.Shutdown(context.Background())) })
 	return s
 }
 

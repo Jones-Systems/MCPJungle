@@ -123,3 +123,24 @@ func TestInitRespectsConfiguredMode(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, model.ModeEnterprise, mode)
 }
+
+func TestCallbackAuthorityOnSharedListener(t *testing.T) {
+	t.Setenv("MCPJUNGLE_ALLOWED_HOSTS", "gateway.example:8080")
+	policy, err := newRequestPolicy(&ServerOptions{BindHost: "0.0.0.0", BindPort: "8080"})
+	require.NoError(t, err)
+	req := httptest.NewRequest("POST", "/api/dashboard/servers", nil)
+	req.Host = "unlisted.example:8080"
+	require.False(t, policy.trustedAuthority(req, true))
+	req.Host = "gateway.example:8080"
+	require.True(t, policy.trustedAuthority(req, true))
+}
+
+func TestDefaultPortAndTLSOrigin(t *testing.T) {
+	policy := requestPolicy{bindHost: "::1", bindPort: "443"}
+	req := httptest.NewRequest("POST", "https://[::1]/init", nil)
+	req.Header.Set("Origin", "https://[::1]:443")
+	require.True(t, policy.trustedAuthority(req, false))
+	require.True(t, policy.sameOriginRequest(req))
+	req.Header.Add("Origin", "https://other.example")
+	require.False(t, policy.sameOriginRequest(req))
+}
