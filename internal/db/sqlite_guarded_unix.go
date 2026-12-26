@@ -11,6 +11,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"syscall"
 
 	gosqlite "github.com/glebarez/go-sqlite"
 	"github.com/glebarez/sqlite"
@@ -67,6 +68,21 @@ type guardedSQLiteConnector struct {
 
 func (c *guardedSQLiteConnector) Driver() driver.Driver { return &gosqlite.Driver{} }
 
+func (c *guardedSQLiteConnector) verifyFile(filename string) error {
+	if err := c.verifyPath(filename); err != nil {
+		return err
+	}
+	info, err := c.heldFile.Stat()
+	if err != nil {
+		return fmt.Errorf("stat guarded SQLite database: %w", err)
+	}
+	// SQLite finds its WAL by pathname, even when two hard links share the writer lock.
+	if info.Sys().(*syscall.Stat_t).Nlink > 1 {
+		return fmt.Errorf("registration database has multiple hard links (SQLite WAL requires a single pathname)")
+	}
+	return nil
+}
+
 // Preserve the pinned driver's context-aware methods on database/sql's normal paths.
 type sqliteDriverConn interface {
 	driver.Conn
@@ -88,7 +104,7 @@ func (c *guardedSQLiteConnector) Connect(ctx context.Context) (driver.Conn, erro
 		return nil, err
 	}
 	// database/sql can discard a connection after a canceled transaction even without a lifetime limit.
-	if err := c.verifyPath(c.filename); err != nil {
+	if err := c.verifyFile(c.filename); err != nil {
 		return nil, err
 	}
 	token := rand.Text()
@@ -150,7 +166,7 @@ func (c *guardedSQLiteConn) pragma(ctx context.Context, name string) (driver.Val
 }
 
 func (c *guardedSQLiteConn) verifyWriter(ctx context.Context) error {
-	if err := c.connector.verifyPath(c.native.filename()); err != nil {
+	if err := c.connector.verifyFile(c.native.filename()); err != nil {
 		return err
 	}
 	if err := c.native.verifyMain(c.connector.heldFile); err != nil {

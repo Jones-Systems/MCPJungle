@@ -44,6 +44,7 @@ type registrationCoordinator struct {
 	enabled      bool
 	storage      bool
 	postgres     bool
+	platform     string
 	verifyWriter func(context.Context) error
 	stopping     bool
 
@@ -58,13 +59,14 @@ func newRegistrationCoordinator(c *ServiceConfig) *registrationCoordinator {
 		gate: make(chan struct{}, 1), createSlot: make(chan struct{}, 1),
 		workers: map[string]*registrationWorker{}, deleting: map[string]bool{}, closedForDelete: map[string]bool{},
 		closeNotStarted: map[string]struct{}{},
+		platform:        runtime.GOOS,
 	}
 	r.gate <- struct{}{}
 	r.createSlot <- struct{}{}
 	r.storage = c.DB.Migrator().HasTable(&model.RegistrationLifecycle{})
 	r.postgres = c.DB.Dialector.Name() == "postgres"
 	r.verifyWriter = c.RegistrationWriterVerifier
-	r.enabled = r.storage && registrationPlatformSupported(runtime.GOOS) && c.DB.Dialector.Name() == "sqlite" && r.verifyWriter != nil
+	r.enabled = r.storage && registrationPlatformSupported(r.platform) && c.DB.Dialector.Name() == "sqlite" && r.verifyWriter != nil
 	if r.enabled {
 		filename, err := db.SQLiteMainFile(c.DB)
 		r.enabled = err == nil && filename != ""
@@ -98,9 +100,10 @@ func (r *registrationCoordinator) requireWriter(ctx context.Context) error {
 	return r.verifyWriter(ctx)
 }
 
-func (r *registrationCoordinator) canWriteLifecycle() bool {
-	// PostgreSQL still records failures from legacy registration. Managed registration requires SQLite ownership.
-	return r.storage && (r.enabled || r.postgres)
+func (r *registrationCoordinator) canWriteLifecycle(managed bool) bool {
+	// Managed failures require SQLite ownership. Legacy failures also persist on PostgreSQL
+	// and platforms without writer guard support.
+	return r.storage && (r.enabled || (!managed && (r.postgres || !registrationPlatformSupported(r.platform))))
 }
 
 func (m *MCPService) RegistrationContractAvailable() bool {
@@ -206,7 +209,7 @@ func (m *MCPService) finishRegistration(name string, w *registrationWorker, mana
 	// Worker ownership ends only after client closure and durable failure handling.
 	<-r.gate
 	defer r.unlock()
-	if r.canWriteLifecycle() && ((managed && registrationErr != nil) || w.cleanupErr != nil) {
+	if r.canWriteLifecycle(managed) && ((managed && registrationErr != nil) || w.cleanupErr != nil) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		if persistErr := m.persistRegistrationFailure(ctx, name, w, managed); persistErr != nil {
 			w.cleanupErr = errors.Join(w.cleanupErr, persistErr)
@@ -1002,7 +1005,8 @@ func (m *MCPService) deregisterLegacyCoordinated(ctx context.Context, name strin
 			return err
 		}
 		if row != nil {
-			if !row.Fenced && !row.CleanupPending {
+			// A canceled worker can fence a published row without removing its tools.
+			if !row.CleanupPending && (!row.Fenced || row.ServerID != 0) {
 				if err := m.fenceRegistrationRow(ctx, row, nil); err != nil {
 					return err
 				}

@@ -75,6 +75,33 @@ func TestLegacyPostgresCleanupFailurePersistsAcrossRestart(t *testing.T) {
 	assertRegistrationConflict(t, err, "name_fenced")
 }
 
+func TestLegacyCleanupFailurePersistsOnUnsupportedPlatform(t *testing.T) {
+	_, conn := registrationService(t)
+	start := func() *MCPService {
+		r := newRegistrationCoordinator(&ServiceConfig{DB: conn})
+		r.platform = "windows"
+		return &MCPService{db: conn, registration: r}
+	}
+	m := start()
+	require.False(t, m.RegistrationContractAvailable())
+	ctx := context.Background()
+	const name = "legacy-windows-cleanup"
+	_, worker, err := m.beginRegistration(ctx, name, "fixture", false)
+	require.NoError(t, err)
+	worker.cleanupErr = errors.New("fixture close failure")
+	m.finishRegistration(name, worker, false, worker.cleanupErr)
+
+	restarted := start()
+	row, err := restarted.lifecycle(ctx, name)
+	require.NoError(t, err)
+	require.NotNil(t, row)
+	require.True(t, row.Fenced)
+	require.True(t, row.CleanupPending)
+	require.Zero(t, row.ServerID, "discovery failed before publication")
+	_, _, err = restarted.beginRegistration(ctx, name, "fixture", false)
+	assertRegistrationConflict(t, err, "name_fenced")
+}
+
 func TestRegistrationDBCleanupRetriesAfterRestart(t *testing.T) {
 	for _, rejectFailureRecord := range []bool{false, true} {
 		t.Run(fmt.Sprintf("reject_failure_record_%t", rejectFailureRecord), func(t *testing.T) {
@@ -254,6 +281,49 @@ func TestRegistrationDeleteFencesManagedRowCommittedAfterLookup(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, row)
 	require.True(t, registrationRetired(row))
+}
+
+func TestRegistrationDeleteUnpublishesRowFencedAfterLookup(t *testing.T) {
+	m, db := registrationService(t)
+	s, _ := registrationFixture(t, "fenced-during-delete", nil)
+	input := registrationInputFor(t, s)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	registrationCtx, cancelRegistration := context.WithCancel(ctx)
+	defer cancelRegistration()
+	toolName := mergeServerToolNames(s.Name, "echo")
+	groupTools := map[string]bool{}
+	m.SetToolAdditionCallback(func(name string) error {
+		groupTools[name] = true
+		cancelRegistration()
+		return nil
+	})
+	m.SetToolDeletionCallback(func(names ...string) {
+		for _, name := range names {
+			delete(groupTools, name)
+		}
+	})
+	require.NoError(t, db.Exec("CREATE TRIGGER reject_tool_delete BEFORE DELETE ON tools BEGIN SELECT RAISE(ABORT, 'fixture delete failed'); END").Error)
+	const callback = "fixture:publish_and_fence_after_missing_lifecycle_lookup"
+	require.NoError(t, db.Callback().Query().After("gorm:query").Register(callback, func(tx *gorm.DB) {
+		if tx.Statement.Context != ctx || tx.Statement.Schema == nil || tx.Statement.Schema.Name != "RegistrationLifecycle" || !errors.Is(tx.Error, gorm.ErrRecordNotFound) {
+			return
+		}
+		// Complete the canceled registration between DELETE's first and second lookups.
+		require.ErrorIs(t, m.RegisterManagedMcpServer(registrationCtx, input, s), context.Canceled)
+		row, err := m.lifecycle(ctx, s.Name)
+		require.NoError(t, err)
+		require.NotNil(t, row)
+		require.True(t, row.Fenced)
+		require.False(t, row.CleanupPending)
+		require.Equal(t, s.ID, row.ServerID)
+		require.True(t, groupTools[toolName])
+	}))
+	t.Cleanup(func() { _ = db.Callback().Query().Remove(callback) })
+
+	require.ErrorContains(t, m.DeregisterMcpServerContext(ctx, s.Name), "fixture delete failed")
+	require.NotContains(t, groupTools, toolName)
+	require.Nil(t, m.mcpProxyServer.GetTool(toolName))
 }
 
 func TestRegistrationRetirementReplacesDefinition(t *testing.T) {
