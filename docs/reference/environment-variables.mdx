@@ -167,14 +167,15 @@ When the server starts it resolves the database connection in this order:
 
 ## Connections
 
-<ParamField path="SESSION_IDLE_TIMEOUT_SEC" type="integer" default="-1">
+<ParamField path="SESSION_IDLE_TIMEOUT_SEC" type="integer" default="3600">
   Idle timeout in seconds for stateful MCP sessions. A stateful session is kept open between tool calls to avoid cold-start overhead (see [Session modes](/guides/session-modes)).
 
   | Value | Behaviour |
   |---|---|
-  | `-1` (default) | No timeout. Sessions live until the server stops or the server is deregistered. |
-  | `0` | No timeout (equivalent to `-1`). Sessions run until server shutdown. |
-  | `> 0` | Sessions are closed after this many seconds of inactivity. |
+  | Unset | Idle timeout of `3600` seconds. |
+  | `0` | Idle expiry is disabled. |
+  | Positive integer | Idle timeout in seconds. |
+  | Negative integer, including `-1` | Rejected at startup. |
 
   ```bash
   export SESSION_IDLE_TIMEOUT_SEC=300
@@ -226,5 +227,5 @@ When the server starts it resolves the database connection in this order:
 | `MCP_SERVER_INIT_REQ_TIMEOUT_SEC` | Server | `30` | Seconds to wait for MCP server initialization. |
 | `OTEL_ENABLED` | Observability | mode-dependent | Enable OpenTelemetry metrics. |
 | `OTEL_RESOURCE_ATTRIBUTES` | Observability | — | Additional OTel resource attributes. |
-| `SESSION_IDLE_TIMEOUT_SEC` | Connections | `-1` | Idle timeout for stateful sessions. |
+| `SESSION_IDLE_TIMEOUT_SEC` | Connections | `3600` | Idle timeout for stateful sessions. |
 | `MCPJUNGLE_IMAGE_TAG` | Docker | `latest` | Docker image tag for Compose deployments. |

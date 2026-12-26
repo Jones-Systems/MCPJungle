@@ -37,11 +37,14 @@ type groupMCPServers struct {
 
 // An existing group can keep selectors for upstreams that have been removed.
 // Resolve the rest so edits can preserve disabled tools while clearing stale selectors.
-type existingGroupToolResolver struct{ model.ToolResolver }
+type existingGroupToolResolver struct {
+	model.ToolResolver
+	allowMissing func(string) bool // nil permits all selectors when resolving a stored group
+}
 
 func (r existingGroupToolResolver) ListToolsByServer(name string) ([]model.Tool, error) {
 	tools, err := r.ToolResolver.ListToolsByServer(name)
-	if errors.Is(err, apierrors.ErrNotFound) {
+	if errors.Is(err, apierrors.ErrNotFound) && (r.allowMissing == nil || r.allowMissing(name)) {
 		return nil, nil
 	}
 	return tools, err
@@ -156,7 +159,15 @@ func (s *ToolGroupService) UpdateToolGroup(name string, updatedGroup *model.Tool
 		return nil, fmt.Errorf("failed to retrieve the tool group: %w", err)
 	}
 
-	updatedToolNames, err := updatedGroup.ResolveEffectiveTools(s.mcpService)
+	oldServers, err := oldGroup.GetServers()
+	if err != nil {
+		return nil, fmt.Errorf("failed to get included servers of original group: %w", err)
+	}
+	resolver := existingGroupToolResolver{
+		ToolResolver: s.mcpService,
+		allowMissing: func(serverName string) bool { return slices.Contains(oldServers, serverName) },
+	}
+	updatedToolNames, err := updatedGroup.ResolveEffectiveTools(resolver)
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve effective tools of the updated group: %w", err)
 	}
@@ -183,7 +194,7 @@ func (s *ToolGroupService) UpdateToolGroup(name string, updatedGroup *model.Tool
 		return oldGroup, nil
 	}
 
-	oldToolNames, err := oldGroup.ResolveEffectiveTools(existingGroupToolResolver{s.mcpService})
+	oldToolNames, err := oldGroup.ResolveEffectiveTools(resolver)
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve effective tools of original group: %w", err)
 	}
@@ -435,7 +446,7 @@ func (s *ToolGroupService) handleToolAddition(newTool string) error {
 	groupsToUpdate := make([]string, 0, len(groups))
 	for i := range groups {
 		name := groups[i].Name
-		groupTools, err := groups[i].ResolveEffectiveTools(existingGroupToolResolver{s.mcpService})
+		groupTools, err := groups[i].ResolveEffectiveTools(existingGroupToolResolver{ToolResolver: s.mcpService})
 		if err != nil {
 			return fmt.Errorf("failed to resolve effective tools for group %s: %w", name, err)
 		}

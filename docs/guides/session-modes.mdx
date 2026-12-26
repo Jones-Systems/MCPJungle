@@ -56,7 +56,7 @@ A persistent connection is closed in three situations:
     Running `mcpjungle deregister <name>` closes the connection and removes the server from the registry.
   </Card>
   <Card title="Idle timeout expires" icon="clock">
-    If `SESSION_IDLE_TIMEOUT_SEC` is set on the Mcpjungle server, connections that have been idle for longer than that duration are closed automatically.
+    Mcpjungle closes connections that exceed the idle timeout when idle expiry is enabled.
   </Card>
 </CardGroup>
 
@@ -69,12 +69,12 @@ export SESSION_IDLE_TIMEOUT_SEC=300  # close connections idle for more than 5 mi
 mcpjungle start
 ```
 
-The default value is `-1`, which disables the timeout entirely — stateful connections stay open until the server stops or the server is deregistered.
-
-| Value | Behavior                                                  |
-| ----- | --------------------------------------------------------- |
-| `-1`  | No timeout. Connection stays open indefinitely (default). |
-| `N`   | Connection closed after `N` seconds of inactivity.        |
+| Value | Behavior |
+| ----- | -------- |
+| Unset | Idle timeout of `3600` seconds. |
+| `0` | Idle expiry is disabled. |
+| Positive integer | Idle timeout in seconds. |
+| Negative integer, including `-1` | Rejected at startup. |
 
 ## Choosing a session mode
 

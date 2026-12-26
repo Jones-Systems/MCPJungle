@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/mcpjungle/mcpjungle/internal/model"
+	"github.com/mcpjungle/mcpjungle/pkg/apierrors"
 	"github.com/mcpjungle/mcpjungle/pkg/testhelpers"
 	"github.com/stretchr/testify/require"
 	"gorm.io/datatypes"
@@ -94,6 +95,47 @@ func TestToolGroupUpdateClearsDeregisteredServerSelector(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, servers)
 	require.Equal(t, "cleared", stored.Description)
+	proxy, ok := service.GetToolGroupMCPServer(name)
+	require.True(t, ok)
+	require.Empty(t, proxy.ListTools())
+}
+
+func TestToolGroupUpdateAllowsOnlyPreviouslyStoredMissingServers(t *testing.T) {
+	db := testhelpers.SetupTestDB(t).DB
+	for _, name := range []string{"retired-first", "retired-second"} {
+		upstream, err := model.NewStdioServer(name, "", "fixture", nil, nil, "")
+		require.NoError(t, err)
+		require.NoError(t, db.Create(upstream).Error)
+		require.NoError(t, db.Create(&model.Tool{
+			Name: "call", ServerID: upstream.ID, Enabled: true, InputSchema: datatypes.JSON(`{"type":"object"}`),
+		}).Error)
+	}
+	mcp := newTestMCPService(t, db)
+	t.Cleanup(mcp.Shutdown)
+	service, err := NewToolGroupService(db, mcp)
+	require.NoError(t, err)
+	const name = "partially-cleared"
+	require.NoError(t, service.CreateToolGroup(&model.ToolGroup{
+		Name: name, IncludedServers: datatypes.JSON(`["retired-first","retired-second"]`),
+	}))
+	require.NoError(t, mcp.DeregisterMcpServer("retired-first"))
+	require.NoError(t, mcp.DeregisterMcpServer("retired-second"))
+
+	_, err = service.UpdateToolGroup(name, &model.ToolGroup{
+		IncludedServers: datatypes.JSON(`["retired-second"]`),
+	})
+	require.NoError(t, err)
+	_, err = service.UpdateToolGroup(name, &model.ToolGroup{
+		IncludedServers: datatypes.JSON(`["retired-second","never-registered"]`),
+	})
+	require.ErrorIs(t, err, apierrors.ErrNotFound)
+	require.ErrorContains(t, err, "never-registered")
+
+	stored, err := service.GetToolGroup(name)
+	require.NoError(t, err)
+	servers, err := stored.GetServers()
+	require.NoError(t, err)
+	require.Equal(t, []string{"retired-second"}, servers)
 	proxy, ok := service.GetToolGroupMCPServer(name)
 	require.True(t, ok)
 	require.Empty(t, proxy.ListTools())

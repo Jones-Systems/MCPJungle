@@ -237,6 +237,66 @@ func TestManagedCloseFailureRetainedThroughConcurrentDeregistration(t *testing.T
 	require.True(t, row.CleanupPending)
 }
 
+func TestRegistrationCloseDistinguishesCancellationAfterScheduling(t *testing.T) {
+	m, input, fixture := registrationSessionCleanupFixture(t)
+	sm := m.sessionManager
+	ctx, stop := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stop()
+	canceledCtx, cancelBeforeClose := context.WithCancel(ctx)
+	cancelBeforeClose()
+	err := m.closeRegistrationSession(canceledCtx, input.Name)
+	require.Equal(t, context.Canceled, err)
+	var registrationErr *registrationSessionCloseError
+	require.NotErrorAs(t, err, &registrationErr)
+	require.True(t, sm.HasSession(input.Name))
+
+	closing, releaseClose := make(chan struct{}), make(chan struct{})
+	unblockClose := sync.OnceFunc(func() { close(releaseClose) })
+	defer func() {
+		unblockClose()
+		require.NoError(t, sm.CloseSession(input.Name))
+	}()
+	fixture.afterClose = func() {
+		close(closing)
+		<-releaseClose
+	}
+	lease, finish, err := sm.beginStart(ctx, &model.McpServer{Name: input.Name})
+	require.NoError(t, err)
+	releaseLease := sync.OnceFunc(func() { finish(nil) })
+	defer releaseLease()
+
+	retireCtx, cancelRetire := context.WithCancel(ctx)
+	defer cancelRetire()
+	retired := make(chan error, 1)
+	go func() { retired <- m.DeregisterMcpServerContext(retireCtx, input.Name) }()
+	select {
+	case <-lease.Done():
+	case <-ctx.Done():
+		t.Fatal("retirement did not cancel the lease")
+	}
+	releaseLease()
+	select {
+	case <-closing:
+	case <-ctx.Done():
+		t.Fatal("retirement did not begin closing the client")
+	}
+	cancelRetire()
+	select {
+	case err = <-retired:
+	case <-ctx.Done():
+		t.Fatal("retirement did not return after cancellation")
+	}
+	var cleanupErr *ConnectionCleanupError
+	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorAs(t, err, &registrationErr)
+	require.ErrorAs(t, err, &cleanupErr)
+	row, err := m.lifecycle(ctx, input.Name)
+	require.NoError(t, err)
+	require.NotNil(t, row)
+	require.True(t, row.Fenced)
+	require.True(t, row.CleanupPending)
+}
+
 func TestSessionInvalidationDistinguishesCallerCancellationAndMatchesClient(t *testing.T) {
 	sm := NewSessionManager(&SessionManagerConfig{})
 	defer sm.Shutdown()
@@ -449,6 +509,77 @@ func TestShutdownReportsGenuineSessionCloseFailure(t *testing.T) {
 	require.ErrorIs(t, m.ShutdownWithError(context.Background()), transport.ErrChildShutdownTimeout)
 	require.ErrorIs(t, sm.Shutdown(), transport.ErrChildShutdownTimeout)
 	require.Equal(t, 1, fixture.closeCalls)
+}
+
+func TestShutdownDrainsSessionsAfterRegistrationCleanupFailure(t *testing.T) {
+	sm := NewSessionManager(&SessionManagerConfig{})
+	fixture := &registrationFixtureTransport{closeErr: transport.ErrChildShutdownTimeout}
+	sm.sessions["cached"] = &ManagedSession{Client: client.NewClient(fixture)}
+	coordinator := &registrationCoordinator{
+		gate:    make(chan struct{}, 1),
+		workers: make(map[string]*registrationWorker),
+	}
+	coordinator.unlock()
+	m := &MCPService{sessionManager: sm, registration: coordinator}
+	registrationErr := errors.New("unproved registration cleanup")
+	m.retainCleanupFailure("registration", registrationErr)
+
+	err := m.ShutdownWithError(context.Background())
+	require.ErrorIs(t, err, registrationErr)
+	require.ErrorIs(t, err, fixture.closeErr)
+	require.Equal(t, 1, fixture.closeCalls)
+}
+
+func TestShutdownSchedulesEveryCloseBeforeWaiting(t *testing.T) {
+	sm := NewSessionManager(&SessionManagerConfig{})
+	slowClosing, releaseSlow := make(chan struct{}), make(chan struct{})
+	fastClosed := make(chan struct{})
+	sm.sessions["slow"] = &ManagedSession{Client: client.NewClient(&registrationSessionCleanupTransport{
+		afterClose: func() {
+			close(slowClosing)
+			<-releaseSlow
+		},
+	})}
+	sm.sessions["fast"] = &ManagedSession{Client: client.NewClient(&registrationSessionCleanupTransport{
+		afterClose: func() {
+			// Require concurrent closure regardless of which map entry is visited first.
+			select {
+			case <-slowClosing:
+			case <-releaseSlow:
+			}
+			close(fastClosed)
+		},
+	})}
+
+	guard, stop := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stop()
+	deadline, cancel := context.WithTimeout(guard, 100*time.Millisecond)
+	defer cancel()
+	done := make(chan struct{})
+	var shutdownErr error
+	go func() {
+		shutdownErr = sm.shutdown(deadline)
+		close(done)
+	}()
+	defer func() {
+		close(releaseSlow)
+		<-done
+		require.NoError(t, sm.Shutdown())
+	}()
+
+	select {
+	case <-fastClosed:
+	case <-guard.Done():
+		t.Fatal("shutdown did not close the second client while the first was blocked")
+	}
+	select {
+	case <-done:
+		var cleanupErr *ConnectionCleanupError
+		require.ErrorIs(t, shutdownErr, context.DeadlineExceeded)
+		require.ErrorAs(t, shutdownErr, &cleanupErr)
+	case <-guard.Done():
+		t.Fatal("shutdown did not return at its deadline")
+	}
 }
 
 func TestLegacyDeregisterReportsSessionCloseFailure(t *testing.T) {

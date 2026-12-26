@@ -3,6 +3,7 @@ package mcp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"sync"
@@ -124,13 +125,14 @@ func (m *MCPService) Shutdown() {
 
 // ShutdownWithError drains registration workers before closing upstream sessions.
 func (m *MCPService) ShutdownWithError(ctx context.Context) error {
+	var drainErr error
 	if err := m.ShutdownRegistrations(ctx); err != nil {
-		return fmt.Errorf("registration drain failed: %w", err)
+		drainErr = fmt.Errorf("registration drain failed: %w", err)
 	}
 	if m.sessionManager != nil {
 		if err := m.sessionManager.shutdown(ctx); err != nil {
-			return fmt.Errorf("session drain failed: %w", err)
+			drainErr = errors.Join(drainErr, fmt.Errorf("session drain failed: %w", err))
 		}
 	}
-	return nil
+	return drainErr
 }

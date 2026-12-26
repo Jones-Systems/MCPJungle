@@ -717,6 +717,9 @@ func (m *MCPService) closeRegistrationSession(ctx context.Context, name string) 
 	err := m.sessionManager.closeSession(ctx, name, nil)
 	var cleanupErr *ConnectionCleanupError
 	if errors.As(err, &cleanupErr) {
+		if errors.Is(err, errSessionClosePending) {
+			return &registrationSessionCloseError{err: err}
+		}
 		return &registrationSessionCloseError{err: cleanupErr.Err}
 	}
 	return err

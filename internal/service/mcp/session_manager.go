@@ -45,6 +45,7 @@ type sessionTransition struct {
 }
 
 var errRetrySessionOpen = errors.New("session opening caller canceled")
+var errSessionClosePending = errors.New("session retirement is still in progress")
 
 type replacedManagedSession struct{ session *ManagedSession }
 
@@ -215,7 +216,7 @@ func (sm *SessionManager) acquire(ctx context.Context, server *model.McpServer) 
 		}
 		if pending := sm.creating[name]; pending != nil {
 			sm.mu.Unlock()
-			if err := pending.wait(ctx); err != nil {
+			if err, _ := pending.wait(ctx); err != nil {
 				return nil, err
 			}
 			continue
@@ -299,19 +300,27 @@ func (sm *SessionManager) rememberCleanupFailureLocked(name string, err error) {
 	}
 }
 
-func (t *sessionTransition) wait(ctx context.Context) error {
+func (t *sessionTransition) wait(ctx context.Context) (err error, completed bool) {
 	select {
 	case <-t.done:
-		return t.err
+		return t.err, true
 	case <-ctx.Done():
-		// Prefer a known close outcome when completion and cancellation race.
+		// Prefer a known outcome when completion and cancellation race.
 		select {
 		case <-t.done:
-			return t.err
+			return t.err, true
 		default:
-			return ctx.Err()
+			return ctx.Err(), false
 		}
 	}
+}
+
+func (t *sessionTransition) waitForClose(ctx context.Context) error {
+	err, completed := t.wait(ctx)
+	if !completed {
+		return &ConnectionCleanupError{Err: fmt.Errorf("%w: %w", errSessionClosePending, err)}
+	}
+	return err
 }
 
 // closeSession starts one retirement per name and shares its outcome with
@@ -336,24 +345,29 @@ func (sm *SessionManager) closeSession(ctx context.Context, name string, shouldC
 		sm.mu.Unlock()
 		return err
 	}
-	session := sm.sessions[name]
-	if shouldClose != nil && (session == nil || !shouldClose(session)) {
-		sm.mu.Unlock()
-		return nil
+	if shouldClose != nil {
+		session := sm.sessions[name]
+		if session == nil || !shouldClose(session) {
+			sm.mu.Unlock()
+			return nil
+		}
 	}
+	pending, err := sm.scheduleCloseLocked(name)
+	sm.mu.Unlock()
+	if pending == nil {
+		return err
+	}
+	return pending.waitForClose(ctx)
+}
+
+// scheduleCloseLocked fences new leases immediately. Retirement continues even
+// if a caller stops waiting for its outcome.
+func (sm *SessionManager) scheduleCloseLocked(name string) (*sessionTransition, error) {
 	if pending := sm.closing[name]; pending != nil {
-		sm.mu.Unlock()
-		return pending.wait(ctx)
+		return pending, nil
 	}
-	if session == nil && len(sm.starts[name]) == 0 {
-		err := sm.cleanupErrorLocked(name)
-		sm.mu.Unlock()
-		return err
-	}
-	if len(sm.starts[name]) == 0 && sm.closeFailures[name] != nil {
-		err := sm.cleanupErrorLocked(name)
-		sm.mu.Unlock()
-		return err
+	if len(sm.starts[name]) == 0 && (sm.sessions[name] == nil || sm.closeFailures[name] != nil) {
+		return nil, sm.cleanupErrorLocked(name)
 	}
 
 	pending := &sessionTransition{done: make(chan struct{})}
@@ -363,14 +377,8 @@ func (sm *SessionManager) closeSession(ctx context.Context, name string, shouldC
 		start.cancel()
 		starts = append(starts, start.done)
 	}
-	sm.mu.Unlock()
-
-	if len(starts) == 0 {
-		sm.finishClose(name, pending, nil)
-		return pending.err
-	}
 	go sm.finishClose(name, pending, starts)
-	return pending.wait(ctx)
+	return pending, nil
 }
 
 func (sm *SessionManager) finishClose(name string, pending *sessionTransition, starts []<-chan struct{}) {
@@ -429,7 +437,7 @@ func (sm *SessionManager) CloseAllSessions() error {
 }
 
 func (sm *SessionManager) closeAllSessions(ctx context.Context) error {
-	sm.mu.RLock()
+	sm.mu.Lock()
 	names := make(map[string]struct{}, len(sm.sessions))
 	for name := range sm.sessions {
 		names[name] = struct{}{}
@@ -443,11 +451,25 @@ func (sm *SessionManager) closeAllSessions(ctx context.Context) error {
 	for name := range sm.closeFailures {
 		names[name] = struct{}{}
 	}
-	sm.mu.RUnlock()
 
+	// Schedule all retirements before spending the caller's deadline on any one.
+	retirements := make(map[string]*sessionTransition, len(names))
 	var err error
 	for name := range names {
-		err = errors.Join(err, sm.closeSession(ctx, name, nil))
+		pending, closeErr := sm.scheduleCloseLocked(name)
+		if closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("close session for server %q: %w", name, closeErr))
+		}
+		if pending != nil {
+			retirements[name] = pending
+		}
+	}
+	sm.mu.Unlock()
+
+	for name, pending := range retirements {
+		if closeErr := pending.waitForClose(ctx); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("close session for server %q: %w", name, closeErr))
+		}
 	}
 	return err
 }
@@ -461,11 +483,6 @@ func (sm *SessionManager) shutdown(ctx context.Context) error {
 	if !sm.stopped {
 		sm.stopped = true
 		close(sm.cleanupStopChan)
-		for _, starts := range sm.starts {
-			for start := range starts {
-				start.cancel()
-			}
-		}
 	}
 	cleanupDone := sm.cleanupDone
 	sm.mu.Unlock()
