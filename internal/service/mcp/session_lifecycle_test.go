@@ -377,6 +377,73 @@ func TestCloseSessionForServerLeavesReplacementStartRunning(t *testing.T) {
 	}
 }
 
+func TestCloseSessionForServerDrainsStatelessGeneration(t *testing.T) {
+	const name, oldID, replacementID = "replaced", 41, 42
+	createdAt := time.Unix(2000, 0)
+	replacementCreatedAt := createdAt.Add(time.Second)
+	for _, test := range []struct {
+		name              string
+		cachedReplacement bool
+	}{
+		{name: "no cached client"},
+		{name: "replacement cached", cachedReplacement: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			sm := NewSessionManager(&SessionManagerConfig{})
+			defer sm.Shutdown()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			old := &model.McpServer{
+				Name: name, SessionMode: types.SessionModeStateless,
+				Model: gorm.Model{ID: oldID, CreatedAt: createdAt},
+			}
+			oldCtx, finishOld, err := sm.beginStart(ctx, old)
+			require.NoError(t, err)
+			releaseOld := sync.OnceFunc(func() { finishOld(nil) })
+			defer releaseOld()
+
+			replacement := &model.McpServer{Name: name, Model: gorm.Model{ID: replacementID, CreatedAt: replacementCreatedAt}}
+			replacementCtx, finishReplacement, err := sm.beginStart(ctx, replacement)
+			require.NoError(t, err)
+			defer finishReplacement(nil)
+			fixture := &registrationFixtureTransport{}
+			var cached *ManagedSession
+			if test.cachedReplacement {
+				cached = &ManagedSession{
+					ServerName: name, ServerID: replacementID, ServerCreatedAt: replacementCreatedAt, Client: client.NewClient(fixture),
+				}
+				sm.sessions[name] = cached
+			}
+
+			closed := make(chan error, 1)
+			go func() { closed <- sm.CloseSessionForServer(name, oldID, createdAt) }()
+			select {
+			case <-oldCtx.Done():
+				require.ErrorIs(t, oldCtx.Err(), context.Canceled)
+			case err := <-closed:
+				t.Fatalf("retirement returned before canceling and draining the old stateless reservation: %v", err)
+			case <-ctx.Done():
+				t.Fatal("retirement did not cancel the old stateless reservation")
+			}
+			select {
+			case err := <-closed:
+				t.Fatalf("retirement returned before old stateless cleanup completed: %v", err)
+			default:
+			}
+			releaseOld()
+			select {
+			case err := <-closed:
+				require.NoError(t, err)
+			case <-ctx.Done():
+				t.Fatal("retirement did not finish after old stateless cleanup completed")
+			}
+			require.NoError(t, replacementCtx.Err())
+			require.Same(t, cached, sm.sessions[name])
+			require.Zero(t, fixture.closeCalls)
+		})
+	}
+}
+
 func TestNameWideCloseDrainsReplacementStartDuringGenerationClose(t *testing.T) {
 	const name = "replaced"
 	createdAt := time.Unix(2000, 0)

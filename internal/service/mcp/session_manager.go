@@ -393,15 +393,10 @@ func (sm *SessionManager) scheduleCloseLocked(name string, generation *ManagedSe
 		return pending, nil
 	}
 
-	starts := make([]<-chan struct{}, 0, len(sm.starts[name]))
-	for start := range sm.starts[name] {
-		if generation != nil &&
-			(start.serverID != generation.ServerID || !start.serverCreatedAt.Equal(generation.ServerCreatedAt)) {
-			continue
-		}
-		start.cancel()
-		starts = append(starts, start.done)
-	}
+	starts := sm.cancelStartsLocked(name, func(start *sessionStart) bool {
+		return generation == nil ||
+			(start.serverID == generation.ServerID && start.serverCreatedAt.Equal(generation.ServerCreatedAt))
+	})
 	if len(starts) == 0 && (sm.sessions[name] == nil || sm.closeFailures[name] != nil) {
 		return nil, sm.cleanupErrorLocked(name)
 	}
@@ -410,6 +405,17 @@ func (sm *SessionManager) scheduleCloseLocked(name string, generation *ManagedSe
 	sm.closing[name] = pending
 	go sm.finishClose(name, pending, starts)
 	return pending, nil
+}
+
+func (sm *SessionManager) cancelStartsLocked(name string, matches func(*sessionStart) bool) []<-chan struct{} {
+	var starts []<-chan struct{}
+	for start := range sm.starts[name] {
+		if matches(start) {
+			start.cancel()
+			starts = append(starts, start.done)
+		}
+	}
+	return starts
 }
 
 func (sm *SessionManager) finishClose(name string, pending *sessionTransition, starts []<-chan struct{}) {
@@ -460,12 +466,36 @@ func (sm *SessionManager) CloseSession(serverName string) error {
 	return sm.closeSession(context.Background(), serverName, nil)
 }
 
-// CloseSessionForServer retires the cached session for the specified server generation.
+// CloseSessionForServer retires the cached session and drains starts for the specified server generation.
 // A zero createdAt matches by server ID alone.
 func (sm *SessionManager) CloseSessionForServer(serverName string, serverID uint, createdAt time.Time) error {
-	return sm.closeSession(context.Background(), serverName, func(session *ManagedSession) bool {
-		return session.ServerID == serverID && (createdAt.IsZero() || createdAt.Equal(session.ServerCreatedAt))
+	matches := func(id uint, registeredAt time.Time) bool {
+		return id == serverID && (createdAt.IsZero() || createdAt.Equal(registeredAt))
+	}
+
+	sm.mu.Lock()
+	if session := sm.sessions[serverName]; session != nil && matches(session.ServerID, session.ServerCreatedAt) {
+		pending, err := sm.scheduleCloseLocked(serverName, session)
+		sm.mu.Unlock()
+		if pending != nil {
+			return pending.waitForClose(context.Background())
+		}
+		return err
+	}
+	starts := sm.cancelStartsLocked(serverName, func(start *sessionStart) bool {
+		return matches(start.serverID, start.serverCreatedAt)
 	})
+	sm.mu.Unlock()
+
+	if len(starts) == 0 {
+		return nil
+	}
+	for _, done := range starts {
+		<-done
+	}
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	return sm.cleanupErrorLocked(serverName)
 }
 
 func (sm *SessionManager) InvalidateSession(serverName string, reason string) error {
