@@ -264,6 +264,7 @@ func SetupTestDB(t *testing.T) *TestDBSetup {
 		&model.Prompt{},
 		&model.Resource{},
 		&model.UpstreamOAuthPendingSession{},
+		&model.UpstreamOAuthSessionResult{},
 		&model.UpstreamOAuthToken{},
 	)
 	AssertNoError(t, err)

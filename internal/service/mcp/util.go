@@ -294,36 +294,17 @@ func createHTTPMcpServerConn(
 	var c *client.Client
 
 	if useStoredUpstreamAuth && db != nil {
-		tokenModel, err := getStoredUpstreamOAuthToken(db, s.Name)
-		if err == nil {
-			hasStoredOAuthTokens := tokenModel.AccessToken != "" || tokenModel.RefreshToken != ""
-			if hasStoredOAuthTokens {
-				scopes, err := scopesFromJSON(tokenModel.Scopes)
-				if err != nil {
-					return nil, fmt.Errorf("failed to decode stored OAuth scopes for server %s: %w", s.Name, err)
-				}
-				oauthConfig := client.OAuthConfig{
-					ClientID:     tokenModel.ClientID,
-					ClientSecret: tokenModel.ClientSecret,
-					RedirectURI:  tokenModel.RedirectURI,
-					Scopes:       scopes,
-					TokenStore: &upstreamOAuthTokenStore{
-						db:         db,
-						serverName: s.Name,
-						transport:  s.Transport,
-					},
-					PKCEEnabled: true,
-				}
-				c, err = client.NewOAuthStreamableHttpClient(conf.URL, oauthConfig, opts...)
-				if err != nil {
-					return nil, fmt.Errorf("failed to create OAuth streamable HTTP client for MCP server: %w", err)
-				}
+		oauthConfig, err := storedUpstreamOAuthConfig(ctx, db, s)
+		if err != nil {
+			return nil, err
+		}
+		if oauthConfig != nil {
+			c, err = client.NewOAuthStreamableHttpClient(conf.URL, *oauthConfig, opts...)
+			if err != nil {
+				return nil, fmt.Errorf("failed to create OAuth streamable HTTP client for MCP server: %w", err)
 			}
-		} else if !errors.Is(err, apierrors.ErrNotFound) {
-			return nil, fmt.Errorf("failed to load stored OAuth token for server %s: %w", s.Name, err)
 		}
 	}
-
 	if c == nil {
 		c, err = client.NewStreamableHttpClient(conf.URL, opts...)
 		if err != nil {
@@ -520,32 +501,15 @@ func createSSEMcpServerConn(
 	}
 
 	if useStoredUpstreamAuth && db != nil {
-		if tokenModel, err := getStoredUpstreamOAuthToken(db, s.Name); err == nil {
-			hasStoredOAuthTokens := tokenModel.AccessToken != "" || tokenModel.RefreshToken != ""
-			if hasStoredOAuthTokens {
-				scopes, err := scopesFromJSON(tokenModel.Scopes)
-				if err != nil {
-					return nil, fmt.Errorf("failed to decode stored OAuth scopes for server %s: %w", s.Name, err)
-				}
-				oauthConfig := client.OAuthConfig{
-					ClientID:     tokenModel.ClientID,
-					ClientSecret: tokenModel.ClientSecret,
-					RedirectURI:  tokenModel.RedirectURI,
-					Scopes:       scopes,
-					TokenStore: &upstreamOAuthTokenStore{
-						db:         db,
-						serverName: s.Name,
-						transport:  s.Transport,
-					},
-					PKCEEnabled: true,
-				}
-				c, err = client.NewOAuthSSEClient(conf.URL, oauthConfig, opts...)
-				if err != nil {
-					return nil, fmt.Errorf("failed to create OAuth SSE client for MCP server: %w", err)
-				}
+		oauthConfig, err := storedUpstreamOAuthConfig(ctx, db, s)
+		if err != nil {
+			return nil, err
+		}
+		if oauthConfig != nil {
+			c, err = client.NewOAuthSSEClient(conf.URL, *oauthConfig, opts...)
+			if err != nil {
+				return nil, fmt.Errorf("failed to create OAuth SSE client for MCP server: %w", err)
 			}
-		} else if !errors.Is(err, apierrors.ErrNotFound) {
-			return nil, fmt.Errorf("failed to load stored OAuth token for server %s: %w", s.Name, err)
 		}
 	}
 	if c == nil {

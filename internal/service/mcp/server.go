@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log"
 
-	mcpgotransport "github.com/mark3labs/mcp-go/client/transport"
 	"github.com/mcpjungle/mcpjungle/internal/model"
 	"github.com/mcpjungle/mcpjungle/pkg/apierrors"
 	"github.com/mcpjungle/mcpjungle/pkg/types"
@@ -23,37 +22,14 @@ func (m *MCPService) RegisterMcpServerWithOAuthSupport(
 	force bool,
 	initiatedBy string,
 ) error {
-	// First attempt to register the server without involving any oauth flows.
-	// This covers all mcp servers that DO NOT specifically require oauth-based authentication.
-	err := m.registerMcpServerWithoutOAuth(ctx, s)
-	if err == nil {
-		return nil
+	if force || s.Transport == types.TransportStreamableHTTP || s.Transport == types.TransportSSE {
+		return m.registerUpstreamMcpServer(ctx, input, s, force, initiatedBy)
 	}
-
-	// If registration failed and the error is not related to oauth, return error.
-	if s.Transport != types.TransportStreamableHTTP && s.Transport != types.TransportSSE {
-		return err
-	}
-	if !errors.Is(err, mcpgotransport.ErrUnauthorized) {
-		return err
-	}
-
-	// registration failed due to missing/invalid upstream OAuth credentials.
-	// notify the client so the oauth flow can be initiated.
-	return m.bootstrapUpstreamOAuth(ctx, input, s, force, initiatedBy)
+	return m.registerMcpServerWithoutOAuth(ctx, s)
 }
 
-// registerMcpServerWithoutOAuth performs the initial upstream registration
-// attempt without attaching any stored upstream OAuth credentials.
 func (m *MCPService) registerMcpServerWithoutOAuth(ctx context.Context, s *model.McpServer) error {
 	return m.registerMcpServer(ctx, s, false)
-}
-
-// finalizeMcpServerRegistration performs the plain MCP server registration flow
-// once upstream authentication has already been satisfied and any stored
-// upstream OAuth credentials should be attached to the connection attempt.
-func (m *MCPService) finalizeMcpServerRegistration(ctx context.Context, s *model.McpServer) error {
-	return m.registerMcpServer(ctx, s, true)
 }
 
 // registerMcpServer performs the core MCP server registration flow.
@@ -77,6 +53,11 @@ func (m *MCPService) registerMcpServer(ctx context.Context, s *model.McpServer, 
 	if err := validateServerName(s.Name); err != nil {
 		return err
 	}
+	reservation, err := m.reserveUpstreamOAuthName(ctx, s, "", false, "")
+	if err != nil {
+		return err
+	}
+	defer m.releaseUpstreamOAuthName(ctx, reservation)
 
 	// Upon registration, a server is always enabled. Admin can choose to disable it later.
 	s.Enabled = true
@@ -147,39 +128,10 @@ func (m *MCPService) DeregisterMcpServer(name string) error {
 }
 
 func (m *MCPService) deregisterLegacyMcpServer(name string) error {
-	s, err := m.GetMcpServer(name)
-	if err != nil {
-		return fmt.Errorf("failed to get MCP server %s from DB: %w", name, err)
-	}
-	if err := m.deregisterServerTools(s); err != nil {
-		return fmt.Errorf(
-			"failed to deregister tools for server %s, cannot proceed with server deregistration: %w",
-			name,
-			err,
-		)
-	}
-	if err := m.deregisterServerPrompts(s); err != nil {
-		return fmt.Errorf(
-			"failed to deregister prompts for server %s, cannot proceed with server deregistration: %w",
-			name,
-			err,
-		)
-	}
-	if err := m.deregisterServerResources(s); err != nil {
-		return fmt.Errorf(
-			"failed to deregister resources for server %s, cannot proceed with server deregistration: %w",
-			name,
-			err,
-		)
-	}
-	if err := m.db.Unscoped().Delete(s).Error; err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), RegistrationResolveDeadline)
+	defer cancel()
+	if err := m.removeLegacyRegistration(ctx, name); err != nil {
 		return fmt.Errorf("failed to deregister server %s: %w", name, err)
-	}
-	if err := m.db.Unscoped().Where("server_name = ?", name).Delete(&model.UpstreamOAuthToken{}).Error; err != nil {
-		return fmt.Errorf("failed to remove upstream OAuth tokens for server %s: %w", name, err)
-	}
-	if err := m.db.Unscoped().Where("server_name = ?", name).Delete(&model.UpstreamOAuthPendingSession{}).Error; err != nil {
-		return fmt.Errorf("failed to remove pending upstream OAuth sessions for server %s: %w", name, err)
 	}
 
 	if m.sessionManager != nil {
